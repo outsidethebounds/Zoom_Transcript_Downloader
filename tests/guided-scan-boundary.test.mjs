@@ -45,19 +45,41 @@ test('guided metadata discovery is isolated from export APIs', () => {
 test('recording metadata scan calls no mocked download or coordinator API', async () => {
   const scan = blockAfter(content, 'async function scanGuidedRecordingInventory');
   let downloads = 0, coordinatorStarts = 0;
+  let clearedDate = false;
+  const clearButton = { getAttribute: name => name === 'aria-label' ? 'Clear selection' : null, getClientRects: () => [1], click: () => { clearedDate = true; period.innerText = 'From - To'; } };
+  const period = { innerText: '12/26/2025 - 12/26/2026', click() {}, querySelectorAll() { return []; } };
   const sandbox = {
     guidedRecordingScanStopped: false,
+    Date,
+    sleep: async () => {},
     location: { pathname: '/recording/meeting/transcript' },
-    document: { querySelector(selector) { if (selector === 'input[type="password"]') return null; return selector.startsWith('input') ? { value: '' } : { innerText: 'From-To' }; } },
-    requestRecordingMetadataScan: async () => ({ rows: [{ sortKey: 'opaque-row', meetingId: 'occurrence', topic: 'Mock', createTime: '2026-01-01', canDownload: true }], expectedCount: 1, pages: 1 }),
+    document: { querySelector(selector) { if (selector === 'input[type="password"]') return null; return selector.startsWith('input') ? { value: '' } : period; }, querySelectorAll(selector) { return selector === 'button,[role="button"]' ? [clearButton] : []; } },
+    requestRecordingMetadataScan: async () => { assert.equal(clearedDate, true); return { rows: [{ sortKey: 'opaque-row', meetingId: 'occurrence', topic: 'Mock', createTime: '2026-01-01', canDownload: true }], expectedCount: 1, pages: 1 }; },
     chrome: { downloads: { download() { downloads++; } }, runtime: { sendMessage() { coordinatorStarts++; } } },
-    Number, String, Array, Object, Promise, Error, Date,
+    Number, String, Array, Object, Promise, Error,
   };
   const result = await vm.runInNewContext('(' + scan + ')()', sandbox);
   assert.equal(result.ok, true);
   assert.equal(result.count, 1);
+  assert.equal(clearedDate, true);
   assert.equal(downloads, 0);
   assert.equal(coordinatorStarts, 0);
+});
+
+test('recording metadata scan leaves a populated topic search untouched and fails closed', async () => {
+  const scan = blockAfter(content, 'async function scanGuidedRecordingInventory');
+  let dateClicks = 0, metadataRequests = 0;
+  const sandbox = {
+    guidedRecordingScanStopped: false,
+    location: { pathname: '/recording/meeting/transcript' },
+    document: { querySelector(selector) { if (selector === 'input[type="password"]') return null; return selector.startsWith('input') ? { value: 'private search' } : { innerText: '12/26/2025 - 12/26/2026', click() { dateClicks++; } }; } },
+    requestRecordingMetadataScan: async () => { metadataRequests++; return { rows: [], pages: 1 }; },
+    Number, String, Array, Object, Promise, Error, Date,
+  };
+  const result = await vm.runInNewContext('(' + scan + ')()', sandbox);
+  assert.equal(result.ok, false);
+  assert.equal(dateClicks, 0);
+  assert.equal(metadataRequests, 0);
 });
 
 test('workspace starts a batch only from explicit reviewed-download path', () => {
