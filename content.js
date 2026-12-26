@@ -856,7 +856,44 @@ async function scanGuidedRecordingInventory() {
   const search = document.querySelector('input[placeholder="Search by topic or meeting ID"]');
   const period = document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
   if (!search || !period) return { ok: false, error: 'Could not verify Zoom search/date controls; scan is incomplete.' };
-  if ((search.value || '').trim() || (period.innerText || '').replace(/\s+/g, '') !== 'From-To') return { ok: false, error: 'Clear the Zoom date and search filters to scan the complete recordings list.' };
+  if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
+  const periodValue = () => (document.querySelector('[role="combobox"][aria-label="Select a period of time"]')?.innerText || '').replace(/\s+/g, '');
+  if (periodValue() !== 'From-To') {
+    period.click();
+    const pickerRoots = [period];
+    let pickerRoot = period.parentElement;
+    for (let depth = 0; pickerRoot && depth < 5; depth++, pickerRoot = pickerRoot.parentElement) pickerRoots.push(pickerRoot);
+    pickerRoots.push(document);
+    const findClearDate = () => {
+      for (const root of pickerRoots) {
+        const matches = [...root.querySelectorAll('button,[role="button"]')].filter(button => {
+          const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || '').trim();
+          return label === 'Clear selection' && button.getClientRects().length > 0;
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return null;
+      }
+      return null;
+    };
+    const controlDeadline = Date.now() + 2000;
+    let clearDate = findClearDate();
+    while (!clearDate && Date.now() < controlDeadline) {
+      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
+      await sleep(50);
+      clearDate = findClearDate();
+    }
+    if (!clearDate) return { ok: false, error: 'Could not verify Zoom date-filter reset control; scan is incomplete.' };
+    if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
+    clearDate.click();
+    const deadline = Date.now() + 2000;
+    while (periodValue() !== 'From-To' && Date.now() < deadline) {
+      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
+      await sleep(50);
+    }
+    if (periodValue() !== 'From-To') return { ok: false, error: 'Zoom date filter did not clear; scan is incomplete.' };
+  }
+  if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
+  if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
   let apiScan;
   try { apiScan = await requestRecordingMetadataScan(); }
   catch (error) { return { ok: false, error: String(error?.message || error) }; }
