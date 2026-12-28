@@ -166,8 +166,8 @@ function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
-async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null) {
-  const selected = Array.isArray(explicitSelected) ? sourceApi.orderedSources(Object.fromEntries(explicitSelected.map(s => [s === 'recordings' ? 'recordings' : 'myNotes', true]))) : mode === 'page' ? ['recordings'] : sourceApi.orderedSources({ recordings: document.querySelector('#ztd-source-recordings')?.checked, myNotes: document.querySelector('#ztd-source-notes')?.checked });
+async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null, resumeCheckpoint = null) {
+  const selected = Array.isArray(explicitSelected) ? sourceApi.orderedExplicitSources(explicitSelected) : mode === 'page' ? ['recordings'] : sourceApi.orderedSources({ recordings: document.querySelector('#ztd-source-recordings')?.checked, myNotes: document.querySelector('#ztd-source-notes')?.checked });
   if (selected.includes('recordings') && !recordingCapability?.available) { showToast(recordingCapability?.reason || 'Recording export is unavailable.', 'warn', 8000); return { ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }; }
   const settings = explicitSettings && typeof explicitSettings === 'object' ? explicitSettings : await getSettings();
   if (!selected.length) { showToast('Select at least one source.', 'warn'); return; }
@@ -176,7 +176,7 @@ async function startCoordinatedSourceRun(mode, explicitSelected = null, totals =
   setSaveAllRunning(true);
   const activity = document.querySelector('#ztd-activity-note');
   if (activity) activity.textContent = 'Starting selected sources in an inactive worker tab.';
-  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true } });
+  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true, resumeCheckpoint: resumeCheckpoint || undefined } });
   if (!response?.ok) { sourceRunRequested = false; saveAllController.running = false; setSaveAllRunning(false); showToast(response?.error || 'Could not start the source batch.', 'error'); }
 }
 
@@ -906,9 +906,14 @@ async function scanGuidedRecordingInventory() {
   if (Number.isFinite(expected) && expected !== assets.length) return { ok: false, assets, count: assets.length, pages, expectedCount: expected, error: 'Zoom reports ' + expected + ' rows but the authenticated API returned ' + assets.length + '.' };
   return { ok: true, assets, count: assets.length, pages, expectedCount: expected, availableCount, unavailableCount, exhausted: true };
 }
-function recordingFailureDiagnostic(error, fallbackStage = 'row-save') {
+function recordingFailureDiagnostic(error, fallbackStage = 'row-save', item = null, page = null, rowIndex = null) {
   const message = String(error?.message || error || 'Unknown recording export error').replace(/https?:\/\/[^\s]+/g, '[redacted-url]').slice(0, 300);
-  return { stage: String(error?.ztdStage || fallbackStage).slice(0, 40), category: /occurrence|source ids|correlat/i.test(message) ? 'id-correlation' : /capture|readiness|ack/i.test(message) ? 'capture-bridge' : /timed out while waiting for transcript/i.test(message) ? 'response-timeout' : /save|download/i.test(message) ? 'file-save' : 'other', error: message };
+  const diagnostic = { stage: String(error?.ztdStage || fallbackStage).slice(0, 40), category: /occurrence|source ids|correlat/i.test(message) ? 'id-correlation' : /capture|readiness|ack/i.test(message) ? 'capture-bridge' : /timed out while waiting for transcript/i.test(message) ? 'response-timeout' : /save|download/i.test(message) ? 'file-save' : 'other', error: message };
+  const sourceId = String(item?.key || item?.sortKey || '').trim();
+  if (sourceId) diagnostic.sourceId = sourceId.slice(0, 160);
+  if (Number.isInteger(page) && page > 0) diagnostic.page = page;
+  if (Number.isInteger(rowIndex) && rowIndex >= 0) diagnostic.itemIndex = rowIndex + 1;
+  return diagnostic;
 }
 
 async function saveTranscriptRow(item, plannedEntry) {
@@ -1023,7 +1028,7 @@ async function saveVisiblePage(settingsNow, workerRun = sourceWorkerRun) {
     });
     previousItemStartMs = await waitForNextRecordingStart(previousItemStartMs);
     try { results.push(await saveTranscriptRow(rowsNow[i], plannedEntries[i])); } catch (error) {
-      const diagnostic = recordingFailureDiagnostic(error);
+      const diagnostic = recordingFailureDiagnostic(error, 'row-save', rowsNow[i], pagination.currentPage, i);
       log('Recording row capture failed', diagnostic);
       if (workerRun && !workerRun.firstError) workerRun.firstError = diagnostic;
       results.push({ ok: false, error: diagnostic.error, diagnostic });
@@ -1297,7 +1302,7 @@ function renderPanel(rows, settings) {
               targetFilename: pageEntries[i]?.targetFilename || null,
             });
             previousItemStartMs = await waitForNextRecordingStart(previousItemStartMs);
-            try { results.push(await saveTranscriptRow(rowsNow[i], pageEntries[i])); } catch (error) { const diagnostic = recordingFailureDiagnostic(error); log('Recording row capture failed', diagnostic); if (!workerRun.firstError) workerRun.firstError = diagnostic; results.push({ ok: false, error: diagnostic.error, diagnostic }); if (error?.stopSource) { workerRun.downloadBlocked = error.downloadAttention === true; break; } } if (sourceWorkerRun === workerRun) { const progress = recordingProgressSnapshot(workerRun, results, skippedUnavailable); chrome.runtime.sendMessage({ type: 'zoomTranscriptExtension:sourceWorkerProgress', payload: { runId: workerRun.runId, progress, firstError: workerRun.firstError || null, message: 'Processed ' + (progress.saved + progress.skipped + progress.failed) + (Number.isFinite(progress.total) ? ' of ' + progress.total : '') + ' recording transcripts.' } }).catch(() => {}); } if (workerRun.diagnosticStopAfterFirstFailure && workerRun.firstError) break;
+            try { results.push(await saveTranscriptRow(rowsNow[i], pageEntries[i])); } catch (error) { const diagnostic = recordingFailureDiagnostic(error, 'row-save', rowsNow[i], savePageNumber, i); log('Recording row capture failed', diagnostic); if (!workerRun.firstError) workerRun.firstError = diagnostic; results.push({ ok: false, error: diagnostic.error, diagnostic }); if (error?.stopSource) { workerRun.downloadBlocked = error.downloadAttention === true; break; } } if (sourceWorkerRun === workerRun) { const progress = recordingProgressSnapshot(workerRun, results, skippedUnavailable); chrome.runtime.sendMessage({ type: 'zoomTranscriptExtension:sourceWorkerProgress', payload: { runId: workerRun.runId, progress, firstError: workerRun.firstError || null, message: 'Processed ' + (progress.saved + progress.skipped + progress.failed) + (Number.isFinite(progress.total) ? ' of ' + progress.total : '') + ' recording transcripts.' } }).catch(() => {}); } if (workerRun.diagnosticStopAfterFirstFailure && workerRun.firstError) break;
           }
 
           if (workerRun.downloadBlocked || (workerRun.testLimit && results.length >= workerRun.testLimit) || (workerRun.diagnosticStopAfterFirstFailure && workerRun.firstError)) break;
@@ -1311,7 +1316,7 @@ function renderPanel(rows, settings) {
         }
       } finally {
         const failed = results.filter(result => result && result.ok === false).length;
-        await completeRecordingWorker(workerRun, { saved: results.filter(result => result?.ok).length, savedOccurrenceIds: workerRun.settings?.avoidDuplicateMeetings === false ? [] : recordingSavedOccurrenceIds(results), skipped: skippedUnavailable, failed: failed + (workerError && !saveAllController.stopRequested ? 1 : 0), error: workerError, firstError: workerRun.firstError || null, needsUserAction: workerRun.downloadBlocked ? { url: location.href, reason: workerRun.firstError?.error, downloadAttention: true } : null, stopped: saveAllController.stopRequested });
+        await completeRecordingWorker(workerRun, { saved: results.filter(result => result?.ok).length, savedOccurrenceIds: workerRun.settings?.avoidDuplicateMeetings === false ? [] : recordingSavedOccurrenceIds(results), skipped: skippedUnavailable, failed: failed + (workerError && !saveAllController.stopRequested ? 1 : 0), error: workerError, firstError: workerRun.firstError || null, failedItems: results.filter(result => result?.ok === false && result?.diagnostic).map(result => result.diagnostic), needsUserAction: workerRun.downloadBlocked ? { url: location.href, reason: workerRun.firstError?.error, downloadAttention: true } : null, stopped: saveAllController.stopRequested });
       }
 
       stickyPanelMessage = null;
@@ -1446,7 +1451,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'zoomTranscriptExtension:stopGuidedScan') { guidedRecordingScanStopped = true; const pending = pendingRecordingMetadataScan; if (pending) { clearTimeout(pending.timer); pendingRecordingMetadataScan = null; pending.reject(new Error('Scan stopped before metadata pagination was exhausted.')); } sendResponse({ ok: true }); return false; }
   if (message?.type === 'zoomTranscriptExtension:startGuidedDownload') {
     if ((message.payload?.selected || []).includes('recordings') && !recordingCapability?.available) { sendResponse({ ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }); return false; }
-    startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null);
+    startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null);
     sendResponse({ ok: true });
     return false;
   }

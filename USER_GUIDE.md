@@ -54,6 +54,8 @@ Stop during a scan cancels discovery without starting exports. During export, St
 
 For scan failures, retry the incomplete source from Review. Partial rows from that source cannot be exported as a complete inventory, while a completed source scan is retained. For export failures, retry is at the source level, not limited to failed rows. It can export already-saved rows again and create additional uniquely named copies. Existing files are preserved and conflicts are uniquified. Review the warning before retrying. Unavailable entries may be skipped; authentication, rate limits, changed Zoom behavior, and ambiguous failures are reported rather than treated as success.
 
+**My Notes rate limits:** The extension spaces bulk Notes export attempts to reduce the chance of throttling, so large batches may take longer. When Zoom returns HTTP 429 (too many requests) to the direct Notes export, the extension stops rather than immediately retrying. Use **Resume My Notes**, not the source-level retry. Resume continues from the unsaved item in the original folder without re-exporting completed items or Recordings. Wait for the cooldown reported by Zoom; if Zoom did not provide a usable wait time, confirm the cooldown has cleared before resuming. Pacing reduces request pressure but cannot guarantee Zoom will never throttle a run.
+
 If there is no export-count progress for three minutes, the workspace displays a warning. Long bounded Zoom or network waits can be normal. This warning is informational only: it does not stop or restart the export. Check the Zoom source tab or Downloads, and use **Stop download** only if you choose to end the export.
 
 ## Legacy page panel (advanced/fallback)

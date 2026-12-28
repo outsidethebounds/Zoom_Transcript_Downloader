@@ -100,6 +100,6 @@ test('workspace starts a batch only from explicit reviewed-download path', () =>
   assert.equal(inventoryLib.canSaveReviewed(partial, ['recordings']), true, 'reviewed Recording-only export path remains enabled');
   assert.equal(inventoryLib.canSaveReviewed(partial, ['recordings','myNotes']), false, 'partial Notes are not treated as exportable complete source');
   assert.equal(inventoryLib.selectedAssets(partial, ['recordings']).length, 1);
-  assert.equal((workspace.match(/startGuidedDownload/g) || []).length, 1);
+  assert.equal((workspace.match(/startGuidedDownload/g) || []).length, 2, 'reviewed batch and explicit pending-only resume are the only start paths');
   assert.match(background, /type === 'zoomTranscriptExtension:startSourceRun'/);
 });

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createSourcePlan, orderSources } from '../lib/source-plan.mjs';
 import { sendWhenContentReady } from '../lib/content-readiness.mjs';
 import { createDownloadSuppression, shouldSuppressNativeTranscriptDownload } from '../lib/download-suppression.mjs';
-import { datedBatchFolder, sourceFolderPath } from '../lib/download-settings.mjs';
+import { datedBatchFolder, sanitizeDownloadSubfolder, sourceFolderPath } from '../lib/download-settings.mjs';
 const script = fs.readFileSync(new URL('../background.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
 const event = () => ({ listeners: [], addListener(f) { this.listeners.push(f); } });
 const store = data => ({ async get(keys) { if (keys == null) return {...data}; if (typeof keys === 'string') return {[keys]: data[keys]}; return Object.fromEntries(Object.entries(keys).map(([k,v])=>[k,data[k]??v])); }, async set(v) { Object.assign(data,v); }, async remove(k) { delete data[k]; } });
@@ -18,11 +18,38 @@ function fixture(session = {}) {
     tabs:{onUpdated:event(),onRemoved:event(),onActivated:event(),query:async()=>[],create:async opts=>{const t={id:tabId++,status:'complete',url:opts.url};created.push({...t,...opts});return t;},get:async id=>created.find(t=>t.id===id),remove:async id=>removed.push(id),update:async()=>{},sendMessage:async(id,message)=>{sent.push({id,...message});return message.type==='zoomTranscriptExtension:ping'?{ok:true,recordingCapabilityVersion:1,recordingCapabilityAvailable:true}:{ok:true};}},
     downloads:{onCreated:event(),onChanged:event(),onDeterminingFilename:event(),cancel:async()=>{},removeFile:async()=>{},erase:async()=>{},download:async()=>1,search:async()=>[{state:'complete',fileSize:10}]},
   };
-  const ctx=vm.createContext({chrome,createSourcePlan,orderSources,sendWhenContentReady,createDownloadSuppression,shouldSuppressNativeTranscriptDownload,datedBatchFolder,sourceFolderPath,ZTDRecordingCapability:{available:true,reason:'test capability enabled'},Map,Promise,Date,URL,crypto,TextEncoder,Uint8Array,btoa,unescape,encodeURIComponent,console,setTimeout,clearTimeout}); vm.runInContext(script,ctx);
+  const ctx=vm.createContext({chrome,createSourcePlan,orderSources,sendWhenContentReady,createDownloadSuppression,shouldSuppressNativeTranscriptDownload,datedBatchFolder,sanitizeDownloadSubfolder,sourceFolderPath,ZTDRecordingCapability:{available:true,reason:'test capability enabled'},Map,Promise,Date,URL,crypto,TextEncoder,Uint8Array,btoa,unescape,encodeURIComponent,console,setTimeout,clearTimeout}); vm.runInContext(script,ctx);
   const run=(expression)=>vm.runInContext(expression,ctx);
   return {ctx,run,chrome,session,local,sent,created,removed,scriptCalls};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
+{
+ const f=fixture(); await f.run('recoveryReady');
+ const key='ztd:guided-resume-checkpoint';
+ const originUrl='https://zoom.us/recording/meeting/transcript';
+ const checkpoint={runId:'prior-run',folderName:'Previous/ZoomTranscripts-12272026',resumeFromSourceId:'pending-note',total:3,baseline:{saved:1,skipped:0,duplicatesAvoided:0},cooldownUntil:Date.now()+120000,cooldownUnknown:false};
+ f.local[key]=checkpoint;
+ const start=payload=>new Promise(resolve=>f.chrome.runtime.onMessage.listeners[0]({type:'zoomTranscriptExtension:startSourceRun',payload:{originUrl,guidedWorkspace:true,...payload}},{tab:{id:1,url:originUrl}},resolve));
+ const notes={selected:['myNotes']};
+ assert.match((await start(notes)).error,/paused for a Zoom rate limit/);
+ assert.match((await start({...notes,resumeCheckpoint:{...checkpoint,cooldownUntil:0,cooldownConfirmed:true}})).error,/has not elapsed/);
+ checkpoint.cooldownUntil=0; checkpoint.cooldownUnknown=true;
+ assert.match((await start(notes)).error,/Resume My Notes/);
+ assert.match((await start({...notes,resumeCheckpoint:{...checkpoint,cooldownUnknown:false}})).error,/confirm the Zoom cooldown/);
+ assert.equal(f.created.length,0,'no worker tab opens for a blocked export');
+ const recordings=await start({selected:['recordings']});
+ assert.equal(recordings.ok,true,'Notes cooldown does not restrict Recording-only jobs');
+ await tick();
+ f.ctx.rid=recordings.runId;
+ await f.run('handleSourceWorkerResult(10,{runId:rid,source:"recordings",saved:1,failed:0})');
+ assert.equal(f.local[key],checkpoint,'Recording-only jobs preserve the Notes checkpoint');
+ const resumed=await start({...notes,resumeCheckpoint:{...checkpoint,folderName:'Other',cooldownConfirmed:true}});
+ assert.equal(resumed.ok,true,resumed.error);
+ assert.equal(resumed.folderName,checkpoint.folderName,'the saved checkpoint controls the destination');
+ await tick();
+ const worker=f.sent.find(message=>message.type.endsWith('workerStartMyNotes'));
+ assert.equal(worker.payload.resumeCheckpoint.resumeFromSourceId,'pending-note');
+}
 {
  const f=fixture();await f.run('recoveryReady');f.local.avoidDuplicateMeetings=false;
  let settings;
@@ -371,12 +398,15 @@ const tick=()=>new Promise(r=>setImmediate(r));
  const rowError={stage:'capture-ack',category:'capture-bridge',error:'specific row detail'};
  const rowResult=f.run('normalizeSourceWorkerResult({totals:{}},"recordings",{failed:1,error:"generic worker error",firstError:'+JSON.stringify(rowError)+'})');
  assert.deepEqual(JSON.parse(JSON.stringify(rowResult.firstError)),rowError,'a detailed row firstError takes precedence over the fallback');
+ const failedRow=f.run('normalizeSourceWorkerResult({totals:{}},"recordings",{failed:1,failedItems:[{sourceId:"opaque-rec-7",itemIndex:3,page:2,stage:"row-save",category:"file-save",error:"download failed https://files.example/private?token=hidden",title:"private title"}]})');
+ assert.deepEqual(JSON.parse(JSON.stringify(failedRow.failedItems)),[{source:'recordings',stage:'row-save',category:'file-save',error:'download failed [redacted-url]',sourceId:'opaque-rec-7',itemIndex:3,page:2}]);
+ assert.equal(JSON.stringify(failedRow.failedItems).includes('private title'),false,'worker-supplied title is discarded');
 }
 {
  const f=fixture();await f.run('recoveryReady');
- const run={runId:'safe-terminal',originTabId:1,originUrl:'https://zoom.us/recording/meeting/transcript',rootFolder:'Team/ZoomTranscripts-10162026',settings:{},totals:{},mode:'all',plan:createSourcePlan(['myNotes']),results:{myNotes:{saved:2,skipped:1,failed:0,pending:3,transcriptBody:'irrelevant transcript body',content:'irrelevant content',error:'private url must not persist',firstError:{stage:'capture-ack',category:'capture-bridge',error:'postMessage clone failed https://files.example/private?token=private-marker'}}},currentSource:'myNotes',guided:true,finished:false,workerTabId:null};
+ const run={runId:'safe-terminal',originTabId:1,originUrl:'https://zoom.us/recording/meeting/transcript',rootFolder:'Team/ZoomTranscripts-10162026',settings:{},totals:{},mode:'all',plan:createSourcePlan(['myNotes']),results:{myNotes:{saved:2,skipped:1,failed:0,pending:3,transcriptBody:'irrelevant transcript body',content:'irrelevant content',error:'private url must not persist',firstError:{stage:'capture-ack',category:'capture-bridge',error:'postMessage clone failed https://files.example/private?token=private-marker'},failedItems:[{sourceId:'opaque-note-7',itemIndex:8,stage:'file-save',category:'file-save',error:'save failed https://files.example/private?token=private-marker token=raw-secret',title:'must not persist'}]}},currentSource:'myNotes',guided:true,finished:false,workerTabId:null};
  f.ctx.terminalRun=run;await f.run('finishSourceRun(terminalRun)');
- assert.deepEqual(JSON.parse(JSON.stringify(f.session['ztd:last-guided-terminal'].results.myNotes)),{saved:2,skipped:1,duplicatesAvoided:0,failed:0,pending:3,error:true,firstError:{stage:'capture-ack',category:'capture-bridge',error:'postMessage clone failed [redacted-url]'}});
+ assert.deepEqual(JSON.parse(JSON.stringify(f.session['ztd:last-guided-terminal'].results.myNotes)),{saved:2,skipped:1,duplicatesAvoided:0,failed:0,pending:3,error:true,failedItems:[{source:'myNotes',stage:'file-save',category:'file-save',error:'save failed [redacted-url] token=[redacted]',sourceId:'opaque-note-7',itemIndex:8}],firstError:{stage:'capture-ack',category:'capture-bridge',error:'postMessage clone failed [redacted-url]'}});
  assert.equal(JSON.stringify(f.session['ztd:last-guided-terminal']).includes('private url'),false,'terminal journal omits raw worker error detail');
  assert.equal(JSON.stringify(f.session['ztd:last-guided-terminal']).includes('private-marker'),false,'terminal diagnostics redact URL query data');
  assert.equal(JSON.stringify(f.session['ztd:last-guided-terminal']).includes('irrelevant transcript body'),false,'terminal omits supplied body text');

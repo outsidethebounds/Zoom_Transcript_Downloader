@@ -7,7 +7,7 @@
     if (event.source !== window || event.data?.source !== 'ztd-notes-direct-request') return;
     const { requestId, action, fileId } = event.data;
     if (action === 'cancel') {
-      if (activeRequest?.id === requestId) { activeRequest.cancelled = true; activeRequest.wake?.(); }
+      if (activeRequest?.id === requestId) activeRequest.cancelled = true;
       return;
     }
     const reply = payload => window.postMessage({ source: 'ztd-notes-direct-response', requestId, ...payload }, location.origin);
@@ -19,8 +19,7 @@
     const request = { id: requestId, cancelled: false };
     activeRequest = request;
     try {
-      const result = await adapter.exportNote(fn, fileId, () => request.cancelled,
-        ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); request.wake = () => { clearTimeout(timer); resolve(); }; }));
+      const result = await adapter.exportNote(fn, fileId, () => request.cancelled);
       if (!request.cancelled) reply(result);
     } finally { activeRequest = null; }
   });

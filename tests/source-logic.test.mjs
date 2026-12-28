@@ -5,6 +5,9 @@ assert.deepEqual(sources.normalizeSources(undefined), { recordings: true, myNote
 assert.deepEqual(sources.normalizeSources({ recordings: false, myNotes: true }), { recordings: false, myNotes: true });
 assert.deepEqual(sources.orderedSources({ recordings: true, myNotes: true }), ['recordings', 'myNotes']);
 assert.deepEqual(sources.orderedSources({ recordings: false, myNotes: true }), ['myNotes']);
+assert.deepEqual(sources.orderedExplicitSources(['myNotes']), ['myNotes'], 'explicit Notes-only selection must not inherit the default Recording source');
+assert.deepEqual(sources.orderedExplicitSources(['myNotes', 'recordings']), ['recordings', 'myNotes']);
+assert.deepEqual(sources.orderedExplicitSources(['unknown', 'myNotes']), ['myNotes']);
 assert.deepEqual(sources.parseNoteListLabel('IGEL & Imprivata - CX alignment 2026-10-09 14:03(GMT-4:00)'), { title: 'IGEL & Imprivata - CX alignment', dateISO: '2026-10-09', timeHHMM: '1403' });
 assert.deepEqual(sources.parseNoteListLabel('Citrix call w Henry'), null);
 assert.deepEqual(sources.dedupeNotes([{ id: 'a' }, { id: 'a' }, { id: 'b' }, { title: 'no stable ID' }]), [{ id: 'a' }, { id: 'b' }]);

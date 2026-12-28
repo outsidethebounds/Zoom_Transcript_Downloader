@@ -4,8 +4,8 @@ import vm from 'node:vm';
 import sources from '../lib/sources.js';
 const code = fs.readFileSync(new URL('../my-notes.js', import.meta.url), 'utf8')
   .replace("  const initialGuidedWorkspaceStateVersion = guidedWorkspaceStateVersion;\n  chrome.runtime.sendMessage({ type: NS + ':getGuidedTabState' }).then(state => { if (shouldApplyInitialGuidedTabState(initialGuidedWorkspaceStateVersion)) guidedWorkspace = state?.guided === true; if (!guidedWorkspace) addPanel(); }).catch(() => { if (!guidedWorkspace) addPanel(); });\n})();", '  globalThis.adapter = { processNotes, readRows, findRowForLabel, clickTranscriptDownload, waitForDom };\n})();');
-async function run({ stopAfter = 0, missing = false, scope = null, stopAccessIndex = -1, loginAccessIndex = -1, routeFailureIndex = -1, allAccessible = false, direct = false, directKind = 'ready', stopDirect = false, expireOnce = false, expireAlways = false, lateDirect = false, fallbackTimeout = false, savedRecordingOccurrenceIds = [], avoidDuplicateMeetings = true } = {}) {
-  let directRequests = 0, directSaves = 0;
+async function run({ stopAfter = 0, missing = false, scope = null, stopAccessIndex = -1, loginAccessIndex = -1, routeFailureIndex = -1, allAccessible = false, direct = false, directKind = 'ready', stopDirect = false, expireOnce = false, expireAlways = false, lateDirect = false, fallbackTimeout = false, savedRecordingOccurrenceIds = [], avoidDuplicateMeetings = true, resumeCheckpoint = null } = {}) {
+  let directRequests = 0, directSaves = 0; const exportStartTimes = [], nativeExportStartTimes = [];
   let clock = 0, detail = null, count = 20, armed = null, saved = 0, root;
   const windowListeners = new Set();
   const listeners = new Set(), messages = [], roots = [], observers = new Set();
@@ -39,6 +39,7 @@ async function run({ stopAfter = 0, missing = false, scope = null, stopAccessInd
   const download = {
     disabled: false, textContent: '', getAttribute: key => key === 'data-ztd-download-transcript' ? 'true' : null,
     click() {
+      nativeExportStartTimes.push(clock);
       assert.ok(armed && listeners.size, 'completion wait must be registered before clicking');
       assert.equal(location.pathname, '/' + detail.id, 'export belongs to selected stable ID');
       if (fallbackTimeout) return;
@@ -79,9 +80,9 @@ async function run({ stopAfter = 0, missing = false, scope = null, stopAccessInd
   let pagination = { valid: true, method: 'GET', path: '/api/file/meeting_notes/my_notes', status: 200, mime: 'application/json', requestKeys: ['meetingInfoRequired','pageSize'], notesCount: 20, nextPageTokenPresent: true, sequence: 1, pages: 1, totalRows: 20 };
   const context = vm.createContext({ chrome, document, location, ZTDSources: sources,
     window: { addEventListener(type, fn) { if (type === 'message') windowListeners.add(fn); }, removeEventListener(type, fn) { windowListeners.delete(fn); }, postMessage(data) { if (data.source === 'ztd-notes-pagination-probe') queueMicrotask(() => { for (const fn of windowListeners) fn({ source: this, origin: location.origin, data: { source: 'ztd-notes-pagination-state', requestId: data.requestId, payload: pagination } }); }); if (data.source === 'ztd-notes-load-more') { count = 32; pagination = { valid: true, method: 'GET', path: '/api/file/meeting_notes/my_notes', status: 200, mime: 'application/json', requestKeys: ['meetingInfoRequired','pageSize','pageToken'], notesCount: 12, nextPageTokenPresent: false, sequence: pagination.sequence + 1, pages: 2, totalRows: 32 }; queueMicrotask(() => { for (const fn of windowListeners) fn({ source: this, origin: location.origin, data: { source: 'ztd-notes-pagination-result', payload: pagination } }); }); } if (data.source === 'ztd-notes-direct-request' && data.action !== 'cancel') {
-        directRequests++;
+        directRequests++; exportStartTimes.push(clock);
         if (stopDirect) for (const listener of [...listeners]) listener({ type: 'zoomTranscriptExtension:stopSourceWorker' }, {}, () => {});
-        queueMicrotask(() => { for (const fn of windowListeners) fn({source:context.window,data:{source:'ztd-notes-direct-response',requestId:data.requestId,kind:direct?directKind:'unavailable',status:directKind==='inaccessible'?403:401,url:'https://file-paa.zoom.us/ephemeral',expiresAt:1e12}}); });
+        queueMicrotask(() => { for (const fn of windowListeners) fn({source:context.window,data:{source:'ztd-notes-direct-response',requestId:data.requestId,kind:direct?directKind:'unavailable',status:directKind==='inaccessible'?403:directKind==='rateLimit'?429:401,retryAfterMs:directKind==='rateLimit'?10000:undefined,retryAfterProvided:directKind==='rateLimit',url:'https://file-paa.zoom.us/ephemeral',expiresAt:1e12}}); });
       } } },
     history: { back() { queueMicrotask(() => { detail = null; location.pathname = '/allNotes'; count = 20; newRoot(); }); } },
     getComputedStyle: () => ({ overflowY: 'auto' }),
@@ -91,8 +92,8 @@ async function run({ stopAfter = 0, missing = false, scope = null, stopAccessInd
     Event: class {}, MouseEvent: class {}, PointerEvent: class {}, console,
   });
   vm.runInContext(code, context);
-  const result = await context.adapter.processNotes({ runId: 'production-full', mode: scope ? 'page' : 'all', scope, folderPath: 'Batch/My Notes', worker: true, settings: { avoidDuplicateMeetings }, avoidDuplicateMeetings, savedRecordingOccurrenceIds });
-  return { result, messages, saved, directRequests, directSaves, roots, context, document, observers };
+  const result = await context.adapter.processNotes({ runId: 'production-full', mode: scope ? 'page' : 'all', scope, folderPath: 'Batch/My Notes', worker: true, settings: { avoidDuplicateMeetings }, avoidDuplicateMeetings, savedRecordingOccurrenceIds, resumeCheckpoint });
+  return { result, messages, saved, directRequests, directSaves, exportStartTimes, nativeExportStartTimes, roots, context, document, observers };
 }
 const full = await run();
 assert.deepEqual(JSON.parse(JSON.stringify({ saved: full.result.saved, skipped: full.result.skipped, duplicatesAvoided: full.result.duplicatesAvoided, failed: full.result.failed, processed: full.result.processed, discovered: full.result.discovered, eligible: full.result.eligible, pending: full.result.pending })),
@@ -100,6 +101,7 @@ assert.deepEqual(JSON.parse(JSON.stringify({ saved: full.result.saved, skipped: 
 assert.equal(full.saved, 29, 'one native export per successful note; no artificial testLimit/scope');
 assert.ok(full.roots.length > 30, 'SPA replaces root on every return, in the single fallback pass');
 assert.equal(full.messages.filter(m => m.type.endsWith(':expectMyNotesExport')).length, 29);
+assert.ok(full.nativeExportStartTimes.slice(1).every((time,index)=>time-full.nativeExportStartTimes[index]>=5000),'native UI export handoffs also start at least five seconds apart');
 assert.ok(full.messages.filter(m => m.type.endsWith(':expectMyNotesExport')).some(m => m.payload.filename.includes('unknown-date')), 'title-only rows remain in discovery');
 assert.equal(full.result.skipReasons['No transcript access control.'], 1);
 assert.equal(full.result.skipReasons['No enabled Download transcript control.'], 2);
@@ -155,6 +157,7 @@ const directFull = await run({direct:true});
 assert.equal(directFull.result.saved,32);assert.equal(directFull.result.directSaved,32);assert.equal(directFull.result.fallbackSaved,0);
 assert.equal(directFull.roots.length,1,'no detail navigation/preflight from list IDs');
 assert.equal(directFull.directRequests,32);assert.equal(directFull.directSaves,32);
+assert.ok(directFull.exportStartTimes.slice(1).every((time,index)=>time-directFull.exportStartTimes[index]>=5000),'direct exports, including refreshes, start at least five seconds apart');
 assert.equal(directFull.messages.filter(m=>m.type.endsWith(':expectMyNotesExport')).length,0,'no native arm/click in direct mode');
 const directStop = await run({direct:true,stopAfter:1});
 assert.equal(directStop.result.saved,1);assert.equal(directStop.result.pending,31);assert.equal(directStop.directRequests,1);
@@ -168,6 +171,10 @@ const directLogin = await run({direct:true,directKind:'login'});
 assert.equal(directLogin.result.needsUserAction.reason.includes('sign-in'),true);assert.equal(directLogin.result.failed,0);assert.equal(directLogin.directRequests,1);
 const rate = await run({direct:true,directKind:'rateLimit'});
 assert.equal(rate.result.failed,1);assert.equal(rate.directRequests,1);assert.equal(rate.roots.length,1,'rate limit does not fall back aggressively');
+assert.equal(rate.result.failedItems.length,1);
+assert.equal(rate.result.resumeCheckpoint.resumeFromSourceId,'opaque-0');assert.equal(rate.result.resumeCheckpoint.cooldownUnknown,false);assert.equal(rate.result.resumeCheckpoint.cooldownUntil,rate.exportStartTimes[0]+10000);assert.equal(rate.result.pending,31,'429 item remains pending, not skipped or completed');
+assert.deepEqual(JSON.parse(JSON.stringify(rate.result.failedItems[0])),{stage:'file-save',category:'rate-limit',error:'Zoom rate limit reached; stopped immediately without retry. Retry My Notes only after the cooldown.',itemIndex:1,sourceId:'opaque-0'});
+assert.equal(JSON.stringify(rate.result.failedItems).includes('Note 0'),false,'failure journal excludes transcript labels');
 const idless = await run({scope:{notes:[{label:'Note 1 2026-10-11 10:00(GMT-4:00)',title:'Note 1'}]}});
 assert.equal(idless.result.discovered,1);assert.equal(idless.result.fallbackSaved,1,'missing list ID uses label lookup and validates native detail rather than dropping discovery');
 assert.equal(idless.directRequests,0);
@@ -175,9 +182,23 @@ const alwaysExpired = await run({direct:true,expireAlways:true,scope:{notes:[{id
 assert.equal(alwaysExpired.result.failed,1);assert.equal(alwaysExpired.result.saved,0);assert.equal(alwaysExpired.directRequests,2);assert.equal(alwaysExpired.directSaves,2);
 assert.equal(alwaysExpired.result.fallbackSaved,0,'expired signed files never cause an extra native download');
 
+const resumeNotes = [0, 1, 2].map(index => ({ id: 'resume-' + index, label: 'Resume note ' + index, occurrenceId: '' }));
+const resumed = await run({ direct: true, scope: { notes: resumeNotes }, resumeCheckpoint: { total: 3, resumeFromSourceId: 'resume-1', baseline: { saved: 1, skipped: 0, duplicatesAvoided: 0 } } });
+assert.equal(resumed.directRequests, 2, 'resume starts at the failed source ID without re-exporting earlier completed notes');
+assert.equal(resumed.result.saved, 3);
+assert.equal(resumed.result.pending, 0);
+const changedResume = await run({ direct: true, scope: { notes: resumeNotes }, resumeCheckpoint: { total: 4, resumeFromSourceId: 'resume-1', baseline: { saved: 1, skipped: 0, duplicatesAvoided: 0 } } });
+assert.equal(changedResume.directRequests, 0, 'changed inventory is refused before any resumed export');
+assert.match(changedResume.result.error, /no Notes were resumed/i);
+const resumedRate = await run({ direct: true, directKind: 'rateLimit', scope: { notes: resumeNotes }, resumeCheckpoint: { total: 3, resumeFromSourceId: 'resume-1', baseline: { saved: 1, skipped: 0, duplicatesAvoided: 0 } } });
+assert.equal(resumedRate.result.resumeCheckpoint.resumeFromSourceId, 'resume-1');
+assert.equal(resumedRate.result.resumeCheckpoint.baseline.saved, 1);
+
 const timedOutFallback = await run({ fallbackTimeout: true });
 assert.equal(timedOutFallback.result.failed,1);
 assert.equal(timedOutFallback.result.needsUserAction.downloadAttention,true,'native My Notes fallback timeout asks for browser attention');
 assert.match(timedOutFallback.result.firstError.error,/browser download did not respond in time/i);
+assert.deepEqual(JSON.parse(JSON.stringify(timedOutFallback.result.failedItems[0])),{stage:'file-save',category:'download-timeout',error:timedOutFallback.result.firstError.error,itemIndex:1,sourceId:'opaque-0'});
+assert.equal(JSON.stringify(timedOutFallback.result.failedItems).includes('Note 0'),false,'failed row log retains no title');
 assert.ok(timedOutFallback.messages.some(m=>m.type.endsWith(':cancelMyNotesExport')),'timed-out fallback cancels only its correlated export');
 console.log('notes-full-run.test.mjs: all tests passed');

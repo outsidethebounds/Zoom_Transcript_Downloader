@@ -20,6 +20,15 @@
   function setBusy(busy) { for (const id of ['ztd-notes-selected', 'ztd-notes-page']) { const b = panel?.querySelector('#' + id); if (b) b.disabled = busy; } }
   let pendingExportId = null;
   let cancelDirect = null;
+  let lastNotesExportStartMs = 0;
+  async function waitForNotesExportSlot() {
+    while (!stopRequested) {
+      const remaining = 5000 - (Date.now() - lastNotesExportStartMs);
+      if (remaining <= 0) { lastNotesExportStartMs = Date.now(); return true; }
+      await sleep(Math.min(remaining, 100));
+    }
+    return false;
+  }
   let notesPaginationState = null;
   let lastCollectedNotes = [];
   window.addEventListener('message', event => {
@@ -52,8 +61,9 @@
       if (notesPaginationState?.sequence > sequence) finish(notesPaginationState);
     });
   }
-  function requestDirect(fileId) {
+  async function requestDirect(fileId) {
     if (stopRequested) return Promise.resolve({ kind: 'cancelled' });
+    if (!await waitForNotesExportSlot()) return { kind: 'cancelled' };
     return new Promise(resolve => {
       const requestId = 'direct-' + Date.now() + '-' + Math.random().toString(36).slice(2);
       let timer;
@@ -63,8 +73,8 @@
       };
       cancelDirect = () => { window.postMessage({ source: 'ztd-notes-direct-request', action: 'cancel', requestId }, location.origin); finish({ kind: 'cancelled' }); };
       window.addEventListener('message', listener);
-      // Accommodates two bounded Retry-After waits; timeout is a failure, never
-      // an invitation to click a native export while a request may still finish.
+      // A timeout is a failure, never an invitation to click a native export
+      // while this request may still finish.
       timer = setTimeout(() => { window.postMessage({ source: 'ztd-notes-direct-request', action: 'cancel', requestId }, location.origin); finish({ kind: 'failed' }); }, 150000);
       window.postMessage({ source: 'ztd-notes-direct-request', requestId, fileId }, location.origin);
     });
@@ -363,8 +373,18 @@
     stopRequested = config.stopRequested === true;
     activeWorker = true;
     activeWorkerRunId = config.runId || null;
-    const result = { runId: config.runId, source: 'myNotes', saved: 0, skipped: 0, duplicatesAvoided: 0, failed: 0, stopped: false, needsUserAction: null, processed: 0, discovered: 0, eligible: 0, directSaved: 0, fallbackSaved: 0, pending: 0, skipReasons: {} };
+    const result = { runId: config.runId, source: 'myNotes', saved: 0, skipped: 0, duplicatesAvoided: 0, failed: 0, stopped: false, needsUserAction: null, processed: 0, discovered: 0, eligible: 0, directSaved: 0, fallbackSaved: 0, pending: 0, skipReasons: {}, failedItems: [] };
+    const resume = config.resumeCheckpoint && typeof config.resumeCheckpoint === 'object' ? config.resumeCheckpoint : null;
+    const noteFailureDiagnostic = (entry, itemIndex, error, category = 'file-save') => {
+      const message = String(error?.message || error || 'Unknown My Notes export error').replace(/https?:\/\/[^\s]+/g, '[redacted-url]').slice(0, 300);
+      const diagnostic = { stage: 'file-save', category, error: message, itemIndex };
+      const sourceId = String(entry?.id || '').trim();
+      if (sourceId) diagnostic.sourceId = sourceId.slice(0, 160);
+      return diagnostic;
+    };
     let entries = [];
+    let currentEntry = null;
+    let currentItemIndex = null;
     const visited = new Set();
     try {
       status('Waiting for the My Notes list to finish loading.');
@@ -386,23 +406,48 @@
       const planned = new Map();
       for (const row of retainedRows.notes) { const key = row.id || row.label; if (!planned.has(key)) planned.set(key, row); }
       entries = sourcesApi.collisionSafeNoteFilenames([...planned.values()], { filenamePattern: config.settings?.filenamePattern });
+      let resumeStartIndex = 0;
+      if (resume) {
+        const baseline = resume.baseline || {};
+        const saved = Math.max(0, Number(baseline.saved) || 0);
+        const skipped = Math.max(0, Number(baseline.skipped) || 0);
+        const baselineDuplicates = Math.max(0, Number(baseline.duplicatesAvoided) || 0);
+        result.saved = saved;
+        result.skipped = skipped;
+        if (Number(resume.total) !== rows.length || baselineDuplicates !== retainedRows.duplicatesAvoided) {
+          result.failed = 1;
+          result.error = 'Resume checkpoint no longer matches the My Notes inventory or saved Recording associations; no Notes were resumed.';
+          return result;
+        }
+        result.duplicatesAvoided = retainedRows.duplicatesAvoided;
+        resumeStartIndex = entries.findIndex(entry => String(entry.id || '') === String(resume.resumeFromSourceId || ''));
+        if (resumeStartIndex < 0) {
+          result.failed = 1;
+          result.error = 'Resume checkpoint item is no longer in the My Notes inventory; no Notes were resumed.';
+          return result;
+        }
+      }
       let directAvailable = true;
       let root = scrollRoot();
-      for (const entry of entries) {
-        if (stopRequested || result.needsUserAction) { result.stopped = stopRequested; break; }
-        if (visited.has(entry.id || entry.label)) continue;
+      for (let entryIndex = resumeStartIndex; entryIndex < entries.length; entryIndex++) {
+        const entry = entries[entryIndex];
+        currentEntry = entry;
+        currentItemIndex = entryIndex + 1;
+        if (stopRequested || result.needsUserAction) { currentEntry = null; currentItemIndex = null; result.stopped = stopRequested; break; }
+        if (visited.has(entry.id || entry.label)) { currentEntry = null; currentItemIndex = null; continue; }
         visited.add(entry.id || entry.label);
         if (entry.id && directAvailable) {
           const direct = await saveDirect(entry, config);
-          if (isLoginBlocker()) { result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab.' }; break; }
+          if (isLoginBlocker()) { currentEntry = null; currentItemIndex = null; result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab.' }; break; }
           if (direct.kind === 'unavailable') directAvailable = false;
           else {
-            if (direct.kind === 'cancelled') { result.stopped = true; break; }
-            if (direct.kind === 'login') { result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab. Sign in there, then retry My Notes only.' }; break; }
+            if (direct.kind === 'cancelled') { currentEntry = null; currentItemIndex = null; result.stopped = true; break; }
+            if (direct.kind === 'login') { currentEntry = null; currentItemIndex = null; result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab. Sign in there, then retry My Notes only.' }; break; }
             result.processed += 1;
             if (direct.kind === 'saved') { result.saved += 1; result.directSaved += 1; result.eligible += 1; }
             else if (direct.kind === 'inaccessible') { result.skipped += 1; const reason = 'Export denied or transcript unavailable (HTTP ' + direct.status + ').'; result.skipReasons[reason] = (result.skipReasons[reason] || 0) + 1; }
-            else { result.failed += 1; result.error = direct.error || (direct.kind === 'rateLimit' ? 'Zoom rate limit reached; stopped after bounded Retry-After retries. Retry My Notes only later.' : 'Authenticated My Notes export failed; stopped to avoid duplicate or misattributed downloads. Retry My Notes only.'); result.firstError = { stage: 'file-save', category: 'file-save', error: result.error }; if (direct.needsUserAction) result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; break; }
+            else { result.failed += 1; result.error = direct.error || (direct.kind === 'rateLimit' ? 'Zoom rate limit reached; stopped immediately without retry. Retry My Notes only after the cooldown.' : 'Authenticated My Notes export failed; stopped to avoid duplicate or misattributed downloads. Retry My Notes only.'); const diagnostic = noteFailureDiagnostic(entry, currentItemIndex, result.error, direct.kind === 'rateLimit' ? 'rate-limit' : 'file-save'); result.failedItems.push(diagnostic); result.firstError = diagnostic; if (direct.kind === 'rateLimit' && entry.id) { const retryAfterMs = Number(direct.retryAfterMs); result.resumeCheckpoint = { resumeFromSourceId: String(entry.id), total: rows.length, baseline: { saved: result.saved, skipped: result.skipped, duplicatesAvoided: result.duplicatesAvoided }, cooldownUntil: Date.now() + (direct.retryAfterProvided === true && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0), cooldownUnknown: direct.retryAfterProvided !== true }; } currentEntry = null; currentItemIndex = null; if (direct.needsUserAction) result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; break; }
+            currentEntry = null; currentItemIndex = null;
             await say('sourceWorkerProgress', { runId: config.runId, progress: { ...result, pending: notesPending(config, result) }, message: 'Saved ' + result.saved + ', skipped ' + result.skipped + ', duplicates avoided ' + result.duplicatesAvoided + ', failed ' + result.failed + '.' });
             continue;
           }
@@ -417,26 +462,28 @@
           break;
         }
         const noteId = currentNoteId();
-        if (!noteId || (entry.id && noteId !== entry.id)) { result.skipped += 1; history.back(); await waitForList(); root = scrollRoot(); continue; }
-        if (!entry.id && visited.has(noteId)) { result.skipped += 1; history.back(); if (!await waitForList()) throw new Error('My Notes list did not return after duplicate detection.'); root = scrollRoot(); continue; }
+        if (!noteId || (entry.id && noteId !== entry.id)) { result.skipped += 1; currentEntry = null; currentItemIndex = null; history.back(); await waitForList(); root = scrollRoot(); continue; }
+        if (!entry.id && visited.has(noteId)) { result.skipped += 1; currentEntry = null; currentItemIndex = null; history.back(); if (!await waitForList()) throw new Error('My Notes list did not return after duplicate detection.'); root = scrollRoot(); continue; }
+        if (!entry.id) currentEntry = { ...entry, id: noteId };
         visited.add(noteId);
         const tab = await transcriptTab();
         const download = tab ? await clickTranscriptDownload() : null;
-        if (isLoginBlocker()) { result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab.' }; break; }
+        if (isLoginBlocker()) { currentEntry = null; currentItemIndex = null; result.needsUserAction = { url: location.origin + '/allNotes', reason: 'Zoom sign-in is required in the dedicated My Notes worker tab.' }; break; }
         if (!tab || !download) {
           if (stopRequested) { result.stopped = true; break; }
           result.skipped += 1;
           const reason = !tab ? 'No transcript access control.' : 'No enabled Download transcript control.';
           result.skipReasons[reason] = (result.skipReasons[reason] || 0) + 1;
+          currentEntry = null; currentItemIndex = null;
           history.back(); if (!await waitForList()) throw new Error('My Notes did not return to All notes after access checking. Retry My Notes only.'); root = scrollRoot(); continue;
         }
         result.eligible += 1;
-        if (stopRequested) { result.stopped = true; break; }
+        if (stopRequested) { currentEntry = null; currentItemIndex = null; result.stopped = true; break; }
         const filename = entry.targetFilename;
         const exportId = 'notes-' + Date.now() + '-' + result.processed;
         const armed = await say('expectMyNotesExport', { exportId, filename, folderPath: config.folderPath });
         if (!armed?.ok) throw new Error('My Notes export could not be armed: ' + (armed?.error || 'worker unavailable') + '. Retry My Notes only.');
-        if (stopRequested) { await say('clearMyNotesExport', { exportId }); result.stopped = true; break; }
+        if (!await waitForNotesExportSlot()) { await say('clearMyNotesExport', { exportId }); result.stopped = true; break; }
         status('My Notes: exporting ' + filename);
         const finishedPromise = new Promise(resolve => {
           const timeout = setTimeout(() => { chrome.runtime.onMessage.removeListener(listener); resolve({ ok: false, timedOut: true }); }, 35000);
@@ -453,8 +500,9 @@
         await say('clearMyNotesExport', { exportId });
         result.processed += 1;
         if (finished.ok) { result.saved += 1; result.fallbackSaved += 1; }
-        else if (finished.timedOut && isLoginBlocker()) result.needsUserAction = { url: location.origin + location.pathname, reason: 'My Notes export is blocked by a sign-in or permission prompt.' };
-        else { result.failed += 1; result.error = finished.error || 'My Notes download was interrupted.'; if (finished.timedOut) { result.error = 'The browser download did not respond in time. Check for an outstanding browser save dialog or Downloads item, close or cancel it if needed, then retry this source.'; await say('cancelMyNotesExport', { exportId }); result.firstError = { stage: 'file-save', category: 'file-save', error: result.error }; result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; break; } }
+        else if (finished.timedOut && isLoginBlocker()) { currentEntry = null; currentItemIndex = null; result.needsUserAction = { url: location.origin + location.pathname, reason: 'My Notes export is blocked by a sign-in or permission prompt.' }; }
+        else { result.failed += 1; result.error = finished.error || 'My Notes download was interrupted.'; if (finished.timedOut) { result.error = 'The browser download did not respond in time. Check for an outstanding browser save dialog or Downloads item, close or cancel it if needed, then retry this source.'; await say('cancelMyNotesExport', { exportId }); } const diagnostic = noteFailureDiagnostic(currentEntry || entry, currentItemIndex, result.error, finished.timedOut ? 'download-timeout' : 'file-save'); result.failedItems.push(diagnostic); result.firstError = result.firstError || diagnostic; if (finished.timedOut) { result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; currentEntry = null; currentItemIndex = null; break; } }
+        currentEntry = null; currentItemIndex = null;
         await say('sourceWorkerProgress', { runId: config.runId, progress: { ...result, pending: notesPending(config, result) }, message: 'Saved ' + result.saved + ', skipped ' + result.skipped + ', duplicates avoided ' + result.duplicatesAvoided + ', failed ' + result.failed + '.' });
         history.back();
         if (!await waitForList()) {
@@ -466,6 +514,11 @@
     } catch (error) {
       result.failed += 1;
       result.error = String(error);
+      if (currentEntry) {
+        const diagnostic = noteFailureDiagnostic(currentEntry, currentItemIndex, error, 'worker-error');
+        result.failedItems.push(diagnostic);
+        result.firstError = result.firstError || diagnostic;
+      }
     } finally {
       if (pendingExportId) { await say('clearMyNotesExport', { exportId: pendingExportId }).catch(() => {}); pendingExportId = null; }
       result.pending = notesPending(config, result);

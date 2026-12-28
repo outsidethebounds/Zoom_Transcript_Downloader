@@ -2,7 +2,7 @@ import { createDownloadSuppression } from './lib/download-suppression.mjs';
 import './lib/recording-capability.js';
 import { createSourcePlan, orderSources } from './lib/source-plan.mjs';
 import { sendWhenContentReady } from './lib/content-readiness.mjs';
-import { datedBatchFolder, sourceFolderPath } from './lib/download-settings.mjs';
+import { datedBatchFolder, sanitizeDownloadSubfolder, sourceFolderPath } from './lib/download-settings.mjs';
 
 const BASE_DEFAULTS = {
   filenamePattern: '{date} - {time} - {title}',
@@ -352,10 +352,27 @@ async function sendToReadyContentScript(tabId, url, message) {
 function sanitizeFailureDiagnostic(value) {
   if (!value || typeof value !== 'object') return null;
   const stages = new Set(['capability', 'occurrence-lookup', 'capture-ack', 'stale-check', 'transcript-response', 'file-save', 'row-save', 'worker']);
-  const categories = new Set(['id-correlation', 'capture-bridge', 'response-timeout', 'file-save', 'other']);
-  const error = String(value.error || '').replace(/https?:\/\/[^\s]+/g, '[redacted-url]').slice(0, 300);
+  const categories = new Set(['id-correlation', 'capture-bridge', 'response-timeout', 'file-save', 'rate-limit', 'download-timeout', 'worker-error', 'other']);
+  const error = String(value.error || '')
+    .replace(/https?:\/\/[^\s]+/g, '[redacted-url]')
+    .replace(/\b(bearer|authorization|cookie|(?:access|refresh)[_-]?token|token)\s*[:=]?\s*[^\s,;]+/gi, '$1=[redacted]')
+    .slice(0, 300);
   if (!error) return null;
-  return { stage: stages.has(value.stage) ? value.stage : 'row-save', category: categories.has(value.category) ? value.category : 'other', error };
+  const diagnostic = { stage: stages.has(value.stage) ? value.stage : 'row-save', category: categories.has(value.category) ? value.category : 'other', error };
+  const sourceId = String(value.sourceId || '').trim();
+  if (sourceId && !/[\u0000-\u001f\u007f]/.test(sourceId)) diagnostic.sourceId = sourceId.slice(0, 160);
+  for (const key of ['itemIndex', 'page']) {
+    const number = Number(value[key]);
+    if (Number.isInteger(number) && number > 0 && number <= 100000) diagnostic[key] = number;
+  }
+  return diagnostic;
+}
+function sanitizeFailedItems(value, source) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 1000).map(item => {
+    const diagnostic = sanitizeFailureDiagnostic(item);
+    return diagnostic ? { source, ...diagnostic } : null;
+  }).filter(Boolean);
 }
 function sanitizeSourceWorkerProgress(progress) {
   return Object.fromEntries(['saved', 'skipped', 'duplicatesAvoided', 'failed', 'processed', 'discovered', 'eligible', 'pending', 'directSaved', 'fallbackSaved'].map(key => [key, progress[key] == null ? null : Math.max(0, Number(progress[key]) || 0)]));
@@ -393,10 +410,25 @@ async function finishSourceRun(run, extra = {}) {
         saved: Math.max(0, Number(result?.saved) || 0), skipped: Math.max(0, Number(result?.skipped) || 0),
         duplicatesAvoided: Math.max(0, Number(result?.duplicatesAvoided) || 0),
         failed: Math.max(0, Number(result?.failed) || 0), pending: Math.max(0, Number(result?.pending) || 0), error: Boolean(result?.error),
+        failedItems: sanitizeFailedItems(result?.failedItems, source),
         ...(firstError ? { firstError } : {}),
       }];
     }));
-    await chrome.storage.session.set({ 'ztd:last-guided-terminal': { runId: run.runId, folderName: run.rootFolder, results, interrupted: extra.interrupted === true, stopped: extra.stopped === true, needsUserAction: Boolean(extra.needsUserAction), completedAt: Date.now() } }).catch(() => {});
+    const workerResume = rawResults.myNotes?.resumeCheckpoint;
+    let savedResume = null;
+    if (workerResume && String(workerResume.resumeFromSourceId || '') && Number.isInteger(workerResume.total) && workerResume.total > 0) {
+      savedResume = {
+        version: 1, source: 'myNotes', runId: run.runId, folderName: run.rootFolder, settings: run.settings,
+        resumeFromSourceId: String(workerResume.resumeFromSourceId), total: workerResume.total,
+        baseline: { saved: Math.max(0, Number(workerResume.baseline?.saved) || 0), skipped: Math.max(0, Number(workerResume.baseline?.skipped) || 0), duplicatesAvoided: Math.max(0, Number(workerResume.baseline?.duplicatesAvoided) || 0) },
+        savedRecordingOccurrenceIds: sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds),
+        cooldownUntil: Number(workerResume.cooldownUntil) || 0, cooldownUnknown: workerResume.cooldownUnknown === true,
+      };
+      await chrome.storage.local.set({ 'ztd:guided-resume-checkpoint': savedResume }).catch(() => {});
+    } else if (results.myNotes && !(run.resumeCheckpoint && Number(results.myNotes.pending) > 0)) {
+      await chrome.storage.local.remove('ztd:guided-resume-checkpoint').catch(() => {});
+    }
+    await chrome.storage.session.set({ 'ztd:last-guided-terminal': { runId: run.runId, folderName: run.rootFolder, results, resumeAvailable: Boolean(savedResume || (run.resumeCheckpoint && Number(results.myNotes?.pending) > 0)), resumeCooldownUntil: savedResume?.cooldownUntil || run.resumeCheckpoint?.cooldownUntil || 0, interrupted: extra.interrupted === true, stopped: extra.stopped === true, needsUserAction: Boolean(extra.needsUserAction), completedAt: Date.now() } }).catch(() => {});
   }
   if (run.workerTabId) sourceRunByWorkerTab.delete(run.workerTabId);
   if (run.workerTabId && !extra.keepWorker) await closeOwnedWorkerIfStillOnSource(run, run.workerTabId);
@@ -467,7 +499,7 @@ async function startSourceWorkerInTab(run, tabId, url) {
     const folderName = sourceFolderPath(run.rootFolder, source);
     const message = source === 'recordings'
       ? { type: 'zoomTranscriptExtension:workerStartRecordings', payload: { runId: run.runId, mode: run.mode, folderName, settings: run.settings, testLimit: run.testLimit, diagnosticStopAfterFirstFailure: run.diagnosticStopAfterFirstFailure === true, scope: run.scope, total: run.totals?.recordings } }
-      : { type: 'zoomTranscriptExtension:workerStartMyNotes', payload: { runId: run.runId, mode: run.mode, folderName, folderPath: folderName, settings: run.settings, avoidDuplicateMeetings: run.settings?.avoidDuplicateMeetings !== false, savedRecordingOccurrenceIds: run.settings?.avoidDuplicateMeetings === false ? [] : sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds), testLimit: run.testLimit, scope: run.scope, total: run.totals?.myNotes } };
+      : { type: 'zoomTranscriptExtension:workerStartMyNotes', payload: { runId: run.runId, mode: run.mode, folderName, folderPath: folderName, rootFolder: run.rootFolder, settings: run.settings, avoidDuplicateMeetings: run.settings?.avoidDuplicateMeetings !== false, savedRecordingOccurrenceIds: run.settings?.avoidDuplicateMeetings === false ? [] : sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds), resumeCheckpoint: run.resumeCheckpoint || null, testLimit: run.testLimit, scope: run.scope, total: run.totals?.myNotes } };
     await sendToReadyContentScript(tabId, url, message);
   } catch (error) {
     run.plan.complete(run.currentSource, { saved: 0, skipped: 0, failed: 1, error: 'Could not start the source worker: ' + String(error) });
@@ -486,6 +518,22 @@ async function beginSourceRun(payload, sender, sendResponse) {
   if (typeof originTabId !== 'number') { sendResponse({ ok: false, error: 'The source run must start from a Zoom tab.' }); return; }
   const selected = orderSources(payload?.selected);
   if (!selected.length) { sendResponse({ ok: false, error: 'Select at least one transcript source.' }); return; }
+  const requestedResume = payload?.resumeCheckpoint && typeof payload.resumeCheckpoint === 'object' ? payload.resumeCheckpoint : null;
+  const checkpointKey = 'ztd:guided-resume-checkpoint';
+  const storedResume = selected.includes('myNotes') ? (await chrome.storage.local.get(checkpointKey))[checkpointKey] : null;
+  let resumeCheckpoint = null;
+  if (requestedResume) {
+    if (selected.length !== 1 || selected[0] !== 'myNotes') { sendResponse({ ok: false, error: 'A pending Notes resume may only run My Notes.' }); return; }
+    if (!storedResume || requestedResume.runId !== storedResume.runId || requestedResume.resumeFromSourceId !== storedResume.resumeFromSourceId) { sendResponse({ ok: false, error: 'The My Notes resume checkpoint changed. Reopen the workspace and use Resume My Notes.' }); return; }
+    resumeCheckpoint = storedResume;
+    const resumeFolder = sanitizeDownloadSubfolder(String(resumeCheckpoint.folderName || ''));
+    const cooldownUntil = Number(resumeCheckpoint.cooldownUntil) || 0;
+    if (!resumeFolder || resumeFolder !== resumeCheckpoint.folderName || !String(resumeCheckpoint.resumeFromSourceId || '') || !Number.isInteger(resumeCheckpoint.total) || resumeCheckpoint.total < 1) { sendResponse({ ok: false, error: 'The saved Notes resume checkpoint is invalid.' }); return; }
+    if (cooldownUntil > Date.now()) { sendResponse({ ok: false, error: 'The recorded Zoom rate-limit cooldown has not elapsed.' }); return; }
+    if (resumeCheckpoint.cooldownUnknown === true && requestedResume.cooldownConfirmed !== true) { sendResponse({ ok: false, error: 'The previous Retry-After was not known; confirm the Zoom cooldown has cleared before resuming.' }); return; }
+  } else if (storedResume && (storedResume.cooldownUnknown === true || Number(storedResume.cooldownUntil) > Date.now())) {
+    sendResponse({ ok: false, error: 'My Notes is paused for a Zoom rate limit. Wait for the cooldown and use Resume My Notes instead of starting a new export.' }); return;
+  }
   if (sourceRunsById.size) { sendResponse({ ok: false, error: 'A source batch is already running in this tab.' }); return; }
   const originUrl = String(payload.originUrl || sender.tab.url || '').split('#')[0];
   let recordingUrl = isTranscriptPageUrl(originUrl) ? originUrl : '';
@@ -497,7 +545,11 @@ async function beginSourceRun(payload, sender, sendResponse) {
   if (payload.currentSource === 'myNotes' && isNotesListUrl(originUrl)) notesUrl = originUrl;
   if (payload.currentSource === 'recordings' && isTranscriptPageUrl(originUrl)) recordingUrl = originUrl;
   const runId = 'sources-' + Date.now() + '-' + originTabId;
-  const run = { runId, originTabId, originUrl, rootFolder: datedBatchFolder(payload.settings?.downloadSubfolder), settings: payload.settings || {}, totals: payload.totals || {}, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: [], scope: payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
+  const rootFolder = resumeCheckpoint ? sanitizeDownloadSubfolder(String(resumeCheckpoint.folderName || '')) : datedBatchFolder(payload.settings?.downloadSubfolder);
+  const runSettings = resumeCheckpoint?.settings && typeof resumeCheckpoint.settings === 'object' ? resumeCheckpoint.settings : payload.settings || {};
+  const runTotals = { ...(payload.totals || {}) };
+  if (resumeCheckpoint) runTotals.myNotes = resumeCheckpoint.total;
+  const run = { runId, originTabId, originUrl, rootFolder, settings: runSettings, totals: runTotals, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: sanitizeSavedOccurrenceIds(resumeCheckpoint?.savedRecordingOccurrenceIds), resumeCheckpoint, scope: payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
   sourceRunsById.set(runId, run);
   sourceRunByOriginTab.set(originTabId, run);
   await persistRuns();
@@ -518,6 +570,7 @@ async function stopSourceRun(originTabId) {
 function normalizeSourceWorkerResult(run, source, result = {}) {
   const normalized = { ...result };
   normalized.duplicatesAvoided = Math.max(0, Number(normalized.duplicatesAvoided) || 0);
+  normalized.failedItems = sanitizeFailedItems(normalized.failedItems, source);
   if (source === 'recordings') normalized.savedOccurrenceIds = sanitizeSavedOccurrenceIds(normalized.savedOccurrenceIds, normalized.saved);
   // Recording startup/planning failures can report a terminal error before a
   // row-level firstError exists. Mark it as worker-level rather than guessing
