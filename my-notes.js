@@ -407,6 +407,8 @@
       for (const row of retainedRows.notes) { const key = row.id || row.label; if (!planned.has(key)) planned.set(key, row); }
       entries = sourcesApi.collisionSafeNoteFilenames([...planned.values()], { filenamePattern: config.settings?.filenamePattern });
       let resumeStartIndex = 0;
+      const inventoryIds = entries.map(e => String(e.id || ''));
+      const completed = new Set(resume?.completedIds || []);
       if (resume) {
         const baseline = resume.baseline || {};
         const saved = Math.max(0, Number(baseline.saved) || 0);
@@ -421,6 +423,21 @@
         }
         result.duplicatesAvoided = retainedRows.duplicatesAvoided;
         resumeStartIndex = entries.findIndex(entry => String(entry.id || '') === String(resume.resumeFromSourceId || ''));
+        if (Array.isArray(resume.inventoryIds)) {
+          const current = new Set(inventoryIds);
+          if (current.has('') || current.size !== entries.length || resume.inventoryIds.length !== current.size ||
+              new Set(resume.inventoryIds).size !== current.size || resume.inventoryIds.some(id => !current.has(id)) ||
+              completed.size !== saved + skipped || [...completed].some(id => !current.has(id)) ||
+              completed.has(resume.resumeFromSourceId) || resumeStartIndex < 0) {
+            result.failed = 1;
+            result.error = 'My Notes inventory changed. Nothing resumed. Review the pending items again.';
+            return result;
+          }
+          resumeStartIndex = 0;
+        } else {
+          if (resumeStartIndex !== saved + skipped) resumeStartIndex = -1;
+          inventoryIds.slice(0, Math.max(0,resumeStartIndex)).forEach(id => completed.add(id));
+        }
         if (resumeStartIndex < 0) {
           result.failed = 1;
           result.error = 'Resume checkpoint item is no longer in the My Notes inventory; no Notes were resumed.';
@@ -431,6 +448,7 @@
       let root = scrollRoot();
       for (let entryIndex = resumeStartIndex; entryIndex < entries.length; entryIndex++) {
         const entry = entries[entryIndex];
+        if (completed.has(String(entry.id))) continue;
         currentEntry = entry;
         currentItemIndex = entryIndex + 1;
         if (stopRequested || result.needsUserAction) { currentEntry = null; currentItemIndex = null; result.stopped = stopRequested; break; }
@@ -446,7 +464,7 @@
             result.processed += 1;
             if (direct.kind === 'saved') { result.saved += 1; result.directSaved += 1; result.eligible += 1; }
             else if (direct.kind === 'inaccessible') { result.skipped += 1; const reason = 'Export denied or transcript unavailable (HTTP ' + direct.status + ').'; result.skipReasons[reason] = (result.skipReasons[reason] || 0) + 1; }
-            else { result.failed += 1; result.error = direct.error || (direct.kind === 'rateLimit' ? 'Zoom rate limit reached; stopped immediately without retry. Retry My Notes only after the cooldown.' : 'Authenticated My Notes export failed; stopped to avoid duplicate or misattributed downloads. Retry My Notes only.'); const diagnostic = noteFailureDiagnostic(entry, currentItemIndex, result.error, direct.kind === 'rateLimit' ? 'rate-limit' : 'file-save'); result.failedItems.push(diagnostic); result.firstError = diagnostic; if (direct.kind === 'rateLimit' && entry.id) { const retryAfterMs = Number(direct.retryAfterMs); result.resumeCheckpoint = { resumeFromSourceId: String(entry.id), total: rows.length, baseline: { saved: result.saved, skipped: result.skipped, duplicatesAvoided: result.duplicatesAvoided }, cooldownUntil: Date.now() + (direct.retryAfterProvided === true && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0), cooldownUnknown: direct.retryAfterProvided !== true }; } currentEntry = null; currentItemIndex = null; if (direct.needsUserAction) result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; break; }
+            else { result.failed += 1; result.error = direct.error || (direct.kind === 'rateLimit' ? 'Zoom rate limit reached; stopped immediately without retry. Retry My Notes only after the cooldown.' : 'Authenticated My Notes export failed; stopped to avoid duplicate or misattributed downloads. Retry My Notes only.'); const diagnostic = noteFailureDiagnostic(entry, currentItemIndex, result.error, direct.kind === 'rateLimit' ? 'rate-limit' : 'file-save'); result.failedItems.push(diagnostic); result.firstError = diagnostic; if (direct.kind === 'rateLimit' && entry.id) { const retryAfterMs = Number(direct.retryAfterMs); result.resumeCheckpoint = { inventoryIds, completedIds: [...new Set([...completed, ...inventoryIds.slice(0,entryIndex)])], resumeFromSourceId: String(entry.id), total: rows.length, baseline: { saved: result.saved, skipped: result.skipped, duplicatesAvoided: result.duplicatesAvoided }, cooldownUntil: Date.now() + (direct.retryAfterProvided === true && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0), cooldownUnknown: direct.retryAfterProvided !== true }; } currentEntry = null; currentItemIndex = null; if (direct.needsUserAction) result.needsUserAction = { url: location.origin + location.pathname, reason: result.error, downloadAttention: true }; break; }
             currentEntry = null; currentItemIndex = null;
             await say('sourceWorkerProgress', { runId: config.runId, progress: { ...result, pending: notesPending(config, result) }, message: 'Saved ' + result.saved + ', skipped ' + result.skipped + ', duplicates avoided ' + result.duplicatesAvoided + ', failed ' + result.failed + '.' });
             continue;

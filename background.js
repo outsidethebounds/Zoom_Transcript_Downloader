@@ -419,6 +419,7 @@ async function finishSourceRun(run, extra = {}) {
     if (workerResume && String(workerResume.resumeFromSourceId || '') && Number.isInteger(workerResume.total) && workerResume.total > 0) {
       savedResume = {
         version: 1, source: 'myNotes', runId: run.runId, folderName: run.rootFolder, settings: run.settings,
+        inventoryIds: workerResume.inventoryIds, completedIds: workerResume.completedIds,
         resumeFromSourceId: String(workerResume.resumeFromSourceId), total: workerResume.total,
         baseline: { saved: Math.max(0, Number(workerResume.baseline?.saved) || 0), skipped: Math.max(0, Number(workerResume.baseline?.skipped) || 0), duplicatesAvoided: Math.max(0, Number(workerResume.baseline?.duplicatesAvoided) || 0) },
         savedRecordingOccurrenceIds: sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds),

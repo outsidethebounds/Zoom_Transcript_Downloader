@@ -836,7 +836,12 @@ async function collectDownloadPlan(settings, workerRun = sourceWorkerRun) {
 
     if (workerRun?.testLimit && plannedEntries.length >= workerRun.testLimit) break;
     const moved = await gotoNextPage();
-    if (!moved.ok) break;
+    if (!moved.ok) {
+      if (moved.reason !== 'no-next-page') return { ok:false, error:'Recording planning interrupted on page ' + pageNumber + '. Check Zoom and retry.' };
+      if (!workerRun?.testLimit && workerRun?.total > 0 && plannedEntries.length + skippedUnavailable !== workerRun.total)
+        return { ok:false, error:'Recording inventory changed or rows were not recognized. Scan again.' };
+      break;
+    }
     await sleep(800);
     pageNumber += 1;
   }
@@ -1249,6 +1254,7 @@ function renderPanel(rows, settings) {
           const pagination = getPaginationState();
 
           if (!allRowsNow.length) {
+            workerError = 'Save pass found no transcript rows. Scan again.';
             debugCheckpoint('Save pass found no transcript rows', {
               page: savePageNumber,
               error: 'No transcript rows were found after page reset/navigation.',
@@ -1264,6 +1270,7 @@ function renderPanel(rows, settings) {
             actualRows: rowsNow.length,
           });
           if (!rowsMatchPlan(rowsNow, pageEntries)) {
+            workerError = 'Live page does not match planned rows. Scan again.';
             debugCheckpoint('Live page does not match planned rows', {
               error: 'The live Zoom page no longer matches the planned transcript list. Refresh and try again.',
               page: savePageNumber,
@@ -1307,7 +1314,13 @@ function renderPanel(rows, settings) {
 
           if (workerRun.downloadBlocked || (workerRun.testLimit && results.length >= workerRun.testLimit) || (workerRun.diagnosticStopAfterFirstFailure && workerRun.firstError)) break;
           const moved = await gotoNextPage();
-          if (!moved.ok) break;
+          if (!moved.ok) {
+            if (moved.reason !== 'no-next-page' || savePageNumber !== pagesVisited || results.length !== plannedEntries.length) {
+              workerError = 'Recording export incomplete on page ' + savePageNumber + '. Completed files were preserved.';
+              return;
+            }
+            break;
+          }
           savePageNumber += 1;
           debugCheckpoint('Moved to next page for save pass', {
             nextPage: savePageNumber,

@@ -202,3 +202,10 @@ assert.deepEqual(JSON.parse(JSON.stringify(timedOutFallback.result.failedItems[0
 assert.equal(JSON.stringify(timedOutFallback.result.failedItems).includes('Note 0'),false,'failed row log retains no title');
 assert.ok(timedOutFallback.messages.some(m=>m.type.endsWith(':cancelMyNotesExport')),'timed-out fallback cancels only its correlated export');
 console.log('notes-full-run.test.mjs: all tests passed');
+
+const stableCheckpoint={total:3,resumeFromSourceId:'resume-1',baseline:{saved:1},inventoryIds:resumeNotes.map(n=>n.id),completedIds:['resume-0']};
+const reordered=await run({direct:true,scope:{notes:[resumeNotes[1],resumeNotes[0],resumeNotes[2]]},resumeCheckpoint:stableCheckpoint});
+assert.equal(reordered.directRequests,2);
+assert.equal(reordered.result.saved,3);
+const replaced=await run({direct:true,scope:{notes:[resumeNotes[1],{id:'new'},resumeNotes[2]]},resumeCheckpoint:stableCheckpoint});
+assert.equal(replaced.directRequests,0);
