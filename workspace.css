@@ -16,3 +16,13 @@
 #export-estimate{font-size:14px;font-variant-numeric:tabular-nums}
 #export-actions:not([hidden]){display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:16px 0}
 :focus-visible{outline:3px solid #2563eb;outline-offset:3px}
+
+#filters{display:flex;align-items:end;gap:12px;flex-wrap:wrap;border:1px solid #d3e0f2;padding:15px;border-radius:14px;min-width:0;margin:16px 0}
+#filters label{display:grid;gap:5px;font-size:13px;flex:1;min-width:130px}
+#filters input{min-width:0;width:100%;padding:8px;border:1px solid #b8cbe2;border-radius:8px;font:inherit;box-sizing:border-box}
+#filters p,#selection-count{width:100%;margin:0}
+.asset-row[hidden]{display:none}
+.asset-row input{accent-color:#1462cd;min-width:17px;height:17px}
+#local-history{font-size:14px;margin-top:20px;border-top:1px solid #d3e0f2;padding:16px 0}
+#local-history summary{cursor:pointer;font-weight:600;margin-bottom:12px}
+#history-rows li{margin:10px 0}
