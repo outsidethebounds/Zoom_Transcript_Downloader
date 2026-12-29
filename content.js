@@ -166,7 +166,7 @@ function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
-async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null, resumeCheckpoint = null) {
+async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null, resumeCheckpoint = null, itemIds = null) {
   const selected = Array.isArray(explicitSelected) ? sourceApi.orderedExplicitSources(explicitSelected) : mode === 'page' ? ['recordings'] : sourceApi.orderedSources({ recordings: document.querySelector('#ztd-source-recordings')?.checked, myNotes: document.querySelector('#ztd-source-notes')?.checked });
   if (selected.includes('recordings') && !recordingCapability?.available) { showToast(recordingCapability?.reason || 'Recording export is unavailable.', 'warn', 8000); return { ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }; }
   const settings = explicitSettings && typeof explicitSettings === 'object' ? explicitSettings : await getSettings();
@@ -176,7 +176,7 @@ async function startCoordinatedSourceRun(mode, explicitSelected = null, totals =
   setSaveAllRunning(true);
   const activity = document.querySelector('#ztd-activity-note');
   if (activity) activity.textContent = 'Starting selected sources in an inactive worker tab.';
-  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true, resumeCheckpoint: resumeCheckpoint || undefined } });
+  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : itemIds ? { itemIds } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true, resumeCheckpoint: resumeCheckpoint || undefined } });
   if (!response?.ok) { sourceRunRequested = false; saveAllController.running = false; setSaveAllRunning(false); showToast(response?.error || 'Could not start the source batch.', 'error'); }
 }
 
@@ -803,14 +803,22 @@ async function collectDownloadPlan(settings, workerRun = sourceWorkerRun) {
   let pagesVisited = 0;
   let skippedUnavailable = 0;
   let pageNumber = 1;
+  const requested = workerRun?.scope?.itemIds?.recordings;
+  const wanted = requested && new Set(requested);
+  const found = new Set();
 
   while (true) {
     if (saveAllController.stopRequested) {
       return { ok: false, stopped: true, error: 'Stopped during planning.' };
     }
     const allRowsNow = scanRows();
-    const rowsNow = allRowsNow.filter(r => r.hasDownload);
-    const unavailableNow = Math.max(0, allRowsNow.length - rowsNow.length);
+    const scoped = wanted ? allRowsNow.filter(r => wanted.has(r.key)) : allRowsNow;
+    for (const row of scoped) {
+      if (wanted && found.has(row.key)) return {ok:false,error:'Duplicate recording ID. Scan again.'};
+      found.add(row.key);
+    }
+    const rowsNow = scoped.filter(r => r.hasDownload);
+    const unavailableNow = scoped.length - rowsNow.length;
     const signature = rowSignature(allRowsNow);
     const pagination = getPaginationState();
 
@@ -836,7 +844,13 @@ async function collectDownloadPlan(settings, workerRun = sourceWorkerRun) {
 
     if (workerRun?.testLimit && plannedEntries.length >= workerRun.testLimit) break;
     const moved = await gotoNextPage();
-    if (!moved.ok) break;
+    if (!moved.ok) {
+      if (moved.reason !== 'no-next-page') return { ok:false, error:'Recording planning interrupted on page ' + pageNumber + '. Check Zoom and retry.' };
+      if (wanted && (!wanted.size || found.size !== wanted.size)) return {ok:false,error:'Selected recordings changed. Scan again.'};
+      if (!workerRun?.testLimit && workerRun?.total > 0 && plannedEntries.length + skippedUnavailable !== workerRun.total)
+        return { ok:false, error:'Recording inventory changed or rows were not recognized. Scan again.' };
+      break;
+    }
     await sleep(800);
     pageNumber += 1;
   }
@@ -857,41 +871,56 @@ async function scanGuidedRecordingInventory() {
   const period = document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
   if (!search || !period) return { ok: false, error: 'Could not verify Zoom search/date controls; scan is incomplete.' };
   if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
-  const periodValue = () => (document.querySelector('[role="combobox"][aria-label="Select a period of time"]')?.innerText || '').replace(/\s+/g, '');
-  if (periodValue() !== 'From-To') {
-    period.click();
-    const pickerRoots = [period];
-    let pickerRoot = period.parentElement;
-    for (let depth = 0; pickerRoot && depth < 5; depth++, pickerRoot = pickerRoot.parentElement) pickerRoots.push(pickerRoot);
-    pickerRoots.push(document);
-    const findClearDate = () => {
-      for (const root of pickerRoots) {
-        const matches = [...root.querySelectorAll('button,[role="button"]')].filter(button => {
-          const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || '').trim();
-          return label === 'Clear selection' && button.getClientRects().length > 0;
-        });
-        if (matches.length === 1) return matches[0];
-        if (matches.length > 1) return null;
-      }
-      return null;
-    };
-    const controlDeadline = Date.now() + 2000;
-    let clearDate = findClearDate();
-    while (!clearDate && Date.now() < controlDeadline) {
-      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-      await sleep(50);
-      clearDate = findClearDate();
-    }
-    if (!clearDate) return { ok: false, error: 'Could not verify Zoom date-filter reset control; scan is incomplete.' };
-    if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-    clearDate.click();
-    const deadline = Date.now() + 2000;
-    while (periodValue() !== 'From-To' && Date.now() < deadline) {
-      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-      await sleep(50);
-    }
-    if (periodValue() !== 'From-To') return { ok: false, error: 'Zoom date filter did not clear; scan is incomplete.' };
+  const getPeriod = () => document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
+  function cleared() {
+    const field = getPeriod();
+    if (!field || field.getAttribute?.('aria-busy') === 'true') return false;
+    const label = (field.innerText || '').replace(/\s+/g,'');
+    return /^from[-–—]to$/i.test(label) || (field.classList?.contains('is-placeholder') && !/[0-9]/.test(label));
   }
+  function clearControl(field) {
+    const dialog = document.getElementById?.(field.getAttribute?.('aria-controls') || '');
+    const related = [...document.querySelectorAll('[role="dialog"]')].filter(d =>
+      d.querySelector('[role="grid"],[class*="calendar"],[class*="date-picker"]') || /date|period/i.test(d.getAttribute('aria-label') || ''));
+    const roots = [field, field.parentElement, dialog, ...related].filter(Boolean);
+    if (!field.parentElement || !document.querySelector('[role="dialog"]')) roots.push(document);
+    for (const root of roots) {
+      const controls = [...root.querySelectorAll('button,[role="button"]')].filter(button => {
+        const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || '').trim();
+        const specific = /^clear (?:date(?: range)?|selection|dates)$/i.test(label);
+        if (root === document && field.parentElement && !button.closest?.('[class*="date"],[class*="calendar"]')) return false;
+        return (specific || (root !== document && (root === dialog || root === field.parentElement) && /^clear$/i.test(label)))
+          && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && button.getClientRects().length;
+      });
+      if (controls.length) return controls.length === 1 ? controls[0] : null;
+    }
+    return null;
+  }
+  for (let attempt=0; attempt<2 && !cleared(); attempt++) {
+    const field = getPeriod();
+    if (!field) { await sleep(300); continue; }
+    // Zoom mounts the clear button on mouse entry, not in the calendar.
+    const picker = field.closest?.('.zoom-date-picker');
+    if (picker) {
+      for (const target of new Set([picker,field.parentElement,field])) {
+        for (const type of ['mouseover','mouseenter','mousemove'])
+          target.dispatchEvent(new MouseEvent(type,{bubbles:type!=='mouseenter',view:window}));
+      }
+      await sleep(100);
+    } else if (field.getAttribute?.('aria-expanded') !== 'true') field.click();
+    let clicked = false;
+    for (let tick=0; tick<45 && !cleared(); tick++) {
+      if (guidedRecordingScanStopped) return {ok:false,stopped:true,error:'Scan stopped.'};
+      const live = getPeriod();
+      const button = !clicked && live && (picker
+        ? live.closest('.zoom-date-picker')?.querySelector('button.zoom-date-picker__clear[aria-label="Clear selection"]:not([disabled]):not([aria-disabled="true"])')
+        : clearControl(live));
+      if (button) { button.click(); clicked=true; }
+      await sleep(100);
+    }
+    await sleep(250);
+  }
+  if (!cleared()) return {ok:false,error:'Open Recordings, clear the date range until From – To appears, then choose Retry Recording scan.'};
   if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
   if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
   let apiScan;
@@ -1245,10 +1274,12 @@ function renderPanel(rows, settings) {
         let previousItemStartMs = null;
         while (true) {
           const allRowsNow = scanRows();
-          const rowsNow = allRowsNow.filter(r => r.hasDownload);
+          const wantedIds = workerRun.scope?.itemIds?.recordings;
+          const rowsNow = allRowsNow.filter(r => r.hasDownload && (!wantedIds || wantedIds.includes(r.key)));
           const pagination = getPaginationState();
 
           if (!allRowsNow.length) {
+            workerError = 'Save pass found no transcript rows. Scan again.';
             debugCheckpoint('Save pass found no transcript rows', {
               page: savePageNumber,
               error: 'No transcript rows were found after page reset/navigation.',
@@ -1264,6 +1295,7 @@ function renderPanel(rows, settings) {
             actualRows: rowsNow.length,
           });
           if (!rowsMatchPlan(rowsNow, pageEntries)) {
+            workerError = 'Live page does not match planned rows. Scan again.';
             debugCheckpoint('Live page does not match planned rows', {
               error: 'The live Zoom page no longer matches the planned transcript list. Refresh and try again.',
               page: savePageNumber,
@@ -1307,7 +1339,13 @@ function renderPanel(rows, settings) {
 
           if (workerRun.downloadBlocked || (workerRun.testLimit && results.length >= workerRun.testLimit) || (workerRun.diagnosticStopAfterFirstFailure && workerRun.firstError)) break;
           const moved = await gotoNextPage();
-          if (!moved.ok) break;
+          if (!moved.ok) {
+            if (moved.reason !== 'no-next-page' || savePageNumber !== pagesVisited || results.length !== plannedEntries.length) {
+              workerError = 'Recording export incomplete on page ' + savePageNumber + '. Completed files were preserved.';
+              return;
+            }
+            break;
+          }
           savePageNumber += 1;
           debugCheckpoint('Moved to next page for save pass', {
             nextPage: savePageNumber,
@@ -1444,6 +1482,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true, recordingCapabilityVersion: recordingCapability?.version ?? null, recordingCapabilityAvailable: recordingCapability?.available === true });
     return false;
   }
+  if (message?.type === 'zoomTranscriptExtension:checkAccess') {
+    const login = !!document.querySelector('input[type="password"]');
+    const ok = !login && location.pathname.startsWith('/recording/meeting/transcript') &&
+      !!document.querySelector('input[placeholder="Search by topic or meeting ID"]') &&
+      !!document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
+    sendResponse({ok,login}); return false;
+  }
   if (message?.type === 'zoomTranscriptExtension:scanGuidedRecordings') {
     scanGuidedRecordingInventory().then(sendResponse).catch(error => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -1451,7 +1496,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'zoomTranscriptExtension:stopGuidedScan') { guidedRecordingScanStopped = true; const pending = pendingRecordingMetadataScan; if (pending) { clearTimeout(pending.timer); pendingRecordingMetadataScan = null; pending.reject(new Error('Scan stopped before metadata pagination was exhausted.')); } sendResponse({ ok: true }); return false; }
   if (message?.type === 'zoomTranscriptExtension:startGuidedDownload') {
     if ((message.payload?.selected || []).includes('recordings') && !recordingCapability?.available) { sendResponse({ ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }); return false; }
-    startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null);
+    if (message.payload?.itemIds) startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null, message.payload?.itemIds || null);
+    else startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null);
     sendResponse({ ok: true });
     return false;
   }

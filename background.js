@@ -419,6 +419,7 @@ async function finishSourceRun(run, extra = {}) {
     if (workerResume && String(workerResume.resumeFromSourceId || '') && Number.isInteger(workerResume.total) && workerResume.total > 0) {
       savedResume = {
         version: 1, source: 'myNotes', runId: run.runId, folderName: run.rootFolder, settings: run.settings,
+        selectedNotes: run.scope?.itemIds?.myNotes || null, inventoryIds: workerResume.inventoryIds, completedIds: workerResume.completedIds,
         resumeFromSourceId: String(workerResume.resumeFromSourceId), total: workerResume.total,
         baseline: { saved: Math.max(0, Number(workerResume.baseline?.saved) || 0), skipped: Math.max(0, Number(workerResume.baseline?.skipped) || 0), duplicatesAvoided: Math.max(0, Number(workerResume.baseline?.duplicatesAvoided) || 0) },
         savedRecordingOccurrenceIds: sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds),
@@ -428,6 +429,15 @@ async function finishSourceRun(run, extra = {}) {
     } else if (results.myNotes && !(run.resumeCheckpoint && Number(results.myNotes.pending) > 0)) {
       await chrome.storage.local.remove('ztd:guided-resume-checkpoint').catch(() => {});
     }
+    try {
+      const {keepExportHistory, exportHistory=[]} = await chrome.storage.local.get(['keepExportHistory','exportHistory']);
+      if (keepExportHistory) {
+        const summary = {time:Date.now()};
+        for (const key of ['saved','failed','pending','skipped','duplicatesAvoided'])
+          summary[key] = Object.values(results).reduce((n,r)=>n+r[key],0);
+        await chrome.storage.local.set({exportHistory:[summary,...exportHistory].slice(0,20)});
+      }
+    } catch { /* optional history must not block completion */ }
     await chrome.storage.session.set({ 'ztd:last-guided-terminal': { runId: run.runId, folderName: run.rootFolder, results, resumeAvailable: Boolean(savedResume || (run.resumeCheckpoint && Number(results.myNotes?.pending) > 0)), resumeCooldownUntil: savedResume?.cooldownUntil || run.resumeCheckpoint?.cooldownUntil || 0, interrupted: extra.interrupted === true, stopped: extra.stopped === true, needsUserAction: Boolean(extra.needsUserAction), completedAt: Date.now() } }).catch(() => {});
   }
   if (run.workerTabId) sourceRunByWorkerTab.delete(run.workerTabId);
@@ -549,7 +559,7 @@ async function beginSourceRun(payload, sender, sendResponse) {
   const runSettings = resumeCheckpoint?.settings && typeof resumeCheckpoint.settings === 'object' ? resumeCheckpoint.settings : payload.settings || {};
   const runTotals = { ...(payload.totals || {}) };
   if (resumeCheckpoint) runTotals.myNotes = resumeCheckpoint.total;
-  const run = { runId, originTabId, originUrl, rootFolder, settings: runSettings, totals: runTotals, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: sanitizeSavedOccurrenceIds(resumeCheckpoint?.savedRecordingOccurrenceIds), resumeCheckpoint, scope: payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
+  const run = { runId, originTabId, originUrl, rootFolder, settings: runSettings, totals: runTotals, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: sanitizeSavedOccurrenceIds(resumeCheckpoint?.savedRecordingOccurrenceIds), resumeCheckpoint, scope: resumeCheckpoint?.selectedNotes ? {itemIds:{myNotes:resumeCheckpoint.selectedNotes}} : payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
   sourceRunsById.set(runId, run);
   sourceRunByOriginTab.set(originTabId, run);
   await persistRuns();
