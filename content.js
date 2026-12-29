@@ -871,41 +871,46 @@ async function scanGuidedRecordingInventory() {
   const period = document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
   if (!search || !period) return { ok: false, error: 'Could not verify Zoom search/date controls; scan is incomplete.' };
   if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
-  const periodValue = () => (document.querySelector('[role="combobox"][aria-label="Select a period of time"]')?.innerText || '').replace(/\s+/g, '');
-  if (periodValue() !== 'From-To') {
-    period.click();
-    const pickerRoots = [period];
-    let pickerRoot = period.parentElement;
-    for (let depth = 0; pickerRoot && depth < 5; depth++, pickerRoot = pickerRoot.parentElement) pickerRoots.push(pickerRoot);
-    pickerRoots.push(document);
-    const findClearDate = () => {
-      for (const root of pickerRoots) {
-        const matches = [...root.querySelectorAll('button,[role="button"]')].filter(button => {
-          const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || '').trim();
-          return label === 'Clear selection' && button.getClientRects().length > 0;
-        });
-        if (matches.length === 1) return matches[0];
-        if (matches.length > 1) return null;
-      }
-      return null;
-    };
-    const controlDeadline = Date.now() + 2000;
-    let clearDate = findClearDate();
-    while (!clearDate && Date.now() < controlDeadline) {
-      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-      await sleep(50);
-      clearDate = findClearDate();
-    }
-    if (!clearDate) return { ok: false, error: 'Could not verify Zoom date-filter reset control; scan is incomplete.' };
-    if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-    clearDate.click();
-    const deadline = Date.now() + 2000;
-    while (periodValue() !== 'From-To' && Date.now() < deadline) {
-      if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
-      await sleep(50);
-    }
-    if (periodValue() !== 'From-To') return { ok: false, error: 'Zoom date filter did not clear; scan is incomplete.' };
+  const getPeriod = () => document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
+  function cleared() {
+    const field = getPeriod();
+    if (!field || field.getAttribute?.('aria-busy') === 'true') return false;
+    const label = (field.innerText || '').replace(/\s+/g,'');
+    return /^from[-–—]to$/i.test(label) || (field.classList?.contains('is-placeholder') && !/[0-9]/.test(label));
   }
+  function clearControl(field) {
+    const dialog = document.getElementById?.(field.getAttribute?.('aria-controls') || '');
+    const related = [...document.querySelectorAll('[role="dialog"]')].filter(d =>
+      d.querySelector('[role="grid"],[class*="calendar"],[class*="date-picker"]') || /date|period/i.test(d.getAttribute('aria-label') || ''));
+    const roots = [field, field.parentElement, dialog, ...related].filter(Boolean);
+    if (!field.parentElement || !document.querySelector('[role="dialog"]')) roots.push(document);
+    for (const root of roots) {
+      const controls = [...root.querySelectorAll('button,[role="button"]')].filter(button => {
+        const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || '').trim();
+        const specific = /^clear (?:date(?: range)?|selection|dates)$/i.test(label);
+        if (root === document && field.parentElement && !button.closest?.('[class*="date"],[class*="calendar"]')) return false;
+        return (specific || (root !== document && (root === dialog || root === field.parentElement) && /^clear$/i.test(label)))
+          && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && button.getClientRects().length;
+      });
+      if (controls.length) return controls.length === 1 ? controls[0] : null;
+    }
+    return null;
+  }
+  for (let attempt=0; attempt<2 && !cleared(); attempt++) {
+    const field = getPeriod();
+    if (!field) { await sleep(300); continue; }
+    if (field.getAttribute?.('aria-expanded') !== 'true') field.click();
+    let clicked = false;
+    for (let tick=0; tick<45 && !cleared(); tick++) {
+      if (guidedRecordingScanStopped) return {ok:false,stopped:true,error:'Scan stopped.'};
+      const live = getPeriod();
+      const button = !clicked && live && clearControl(live);
+      if (button) { button.click(); clicked=true; }
+      await sleep(100);
+    }
+    await sleep(250);
+  }
+  if (!cleared()) return {ok:false,error:'Open Recordings, clear the date range until From – To appears, then choose Retry Recording scan.'};
   if ((search.value || '').trim()) return { ok: false, error: 'Clear the Zoom search filter to scan the complete recordings list.' };
   if (guidedRecordingScanStopped) return { ok: false, stopped: true, error: 'Scan stopped before metadata pagination was exhausted.' };
   let apiScan;
@@ -1466,6 +1471,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'zoomTranscriptExtension:ping') {
     sendResponse({ ok: true, recordingCapabilityVersion: recordingCapability?.version ?? null, recordingCapabilityAvailable: recordingCapability?.available === true });
     return false;
+  }
+  if (message?.type === 'zoomTranscriptExtension:checkAccess') {
+    const login = !!document.querySelector('input[type="password"]');
+    const ok = !login && location.pathname.startsWith('/recording/meeting/transcript') &&
+      !!document.querySelector('input[placeholder="Search by topic or meeting ID"]') &&
+      !!document.querySelector('[role="combobox"][aria-label="Select a period of time"]');
+    sendResponse({ok,login}); return false;
   }
   if (message?.type === 'zoomTranscriptExtension:scanGuidedRecordings') {
     scanGuidedRecordingInventory().then(sendResponse).catch(error => sendResponse({ ok: false, error: String(error) }));

@@ -595,6 +595,22 @@
     if (message?.type === NS + ':ping') { sendResponse({ ok: true }); return false; }
     if (message?.type === NS + ':getSourceWorkerState') { sendResponse({ runId: activeWorkerRunId, active: activeWorker }); return false; }
     if (message?.type === NS + ':openPanel') { addPanel(); sendResponse({ ok: true }); return false; }
+    if (message?.type === NS + ':checkAccess') {
+      const login = isLoginBlocker();
+      sendResponse({login,ok:!login && /^\/allNotes\/?$/i.test(location.pathname) && !!document.querySelector(LIST_SELECTOR)});
+      return false;
+    }
+    if (message?.type === NS + ':startGuidedDownload') {
+      const data = message.payload || {};
+      if (data.selected?.length !== 1 || data.selected[0] !== 'myNotes') { sendResponse({ok:false,error:'Choose My Notes only.'}); return false; }
+      say('startSourceRun',{selected:['myNotes'],guidedWorkspace:true,currentSource:'myNotes',originUrl:location.href,
+        mode:'all',settings:data.settings,totals:data.totals,resumeCheckpoint:data.resumeCheckpoint,
+        scope:data.itemIds?{itemIds:data.itemIds}:null}).then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e)}));
+      return true;
+    }
+    if (message?.type === NS + ':stopGuidedDownload') {
+      say('stopSourceRun',{}).then(sendResponse).catch(()=>sendResponse({ok:false}));return true;
+    }
     if (message?.type === NS + ':scanGuidedNotes') {
       scanGuidedNotes().then(sendResponse).catch(error => sendResponse({ ok: false, error: String(error) }));
       return true;
@@ -608,11 +624,13 @@
       return false;
     }
     if (message?.type === NS + ':sourceRunProgress') {
+      if (message.payload?.guided) say('guidedStatus',{...message.payload,message:'My Notes: '+(message.payload.message||'Working')}).catch(()=>{});
       status((message.payload?.source === 'myNotes' ? 'My Notes: ' : 'Recordings: ') + (message.payload?.message || message.payload?.state || 'Working'));
       return false;
     }
     if (message?.type === NS + ':sourceRunFinished' || message?.type === NS + ':sourceRunPaused') {
       const payload = message.payload || {};
+      if (payload.guided) say('guidedFinished',payload).catch(()=>{});
       setBusy(false);
       status(payload.needsUserAction ? 'Action needed: ' + payload.needsUserAction.reason + ' (' + payload.needsUserAction.url + ')' : payload.results?.myNotes?.error ? 'My Notes failed: ' + payload.results.myNotes.error : 'Batch finished.');
       updateResults({ sources: payload.results || {}, needsUserAction: payload.needsUserAction || null, folder: payload.folderName });
