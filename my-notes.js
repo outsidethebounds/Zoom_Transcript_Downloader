@@ -395,7 +395,12 @@
       }
       const allPages = config.mode !== 'page';
       const discoveredRows = config.scope?.notes || (config.scope?.labels ? config.scope.labels.map(label => ({ ...sourcesApi.parseNoteListLabel(label), label })) : await collectNotes(allPages));
-      const rows = config.testLimit ? discoveredRows.slice(0, config.testLimit) : discoveredRows;
+      const requested = config.scope?.itemIds?.myNotes;
+      const wanted = requested && new Set(requested);
+      const chosen = wanted ? discoveredRows.filter(row => wanted.has(row.id || row.label)) : discoveredRows;
+      if (wanted && (!wanted.size || chosen.length !== wanted.size || new Set(chosen.map(row => row.id || row.label)).size !== wanted.size))
+        throw new Error('Selected My Notes changed. Scan again before saving.');
+      const rows = config.testLimit ? chosen.slice(0, config.testLimit) : chosen;
       result.discovered = rows.length;
       const dedupeEnabled = config.avoidDuplicateMeetings !== false && config.settings?.avoidDuplicateMeetings !== false;
       const retainedRows = filterNotesForSavedRecordings(rows, config.savedRecordingOccurrenceIds, dedupeEnabled);

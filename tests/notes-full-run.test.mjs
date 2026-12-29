@@ -209,3 +209,10 @@ assert.equal(reordered.directRequests,2);
 assert.equal(reordered.result.saved,3);
 const replaced=await run({direct:true,scope:{notes:[resumeNotes[1],{id:'new'},resumeNotes[2]]},resumeCheckpoint:stableCheckpoint});
 assert.equal(replaced.directRequests,0);
+
+const oneNote = await run({direct:true,scope:{notes:resumeNotes,itemIds:{myNotes:['resume-1']}}});
+assert.equal(oneNote.directRequests,1);
+assert.equal(oneNote.result.saved,1);
+const absent = await run({direct:true,scope:{notes:resumeNotes,itemIds:{myNotes:['missing']}}});
+assert.equal(absent.directRequests,0);
+assert.equal(absent.result.failed,1);

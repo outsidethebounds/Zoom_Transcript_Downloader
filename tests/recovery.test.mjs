@@ -14,3 +14,12 @@ let now=1,tick;const button={};
 await vm.runInNewContext(ui.slice(ui.indexOf('let cooldownTimer'),ui.indexOf('async function hydrate'))+';refreshResumeControl()',
  {resumeCheckpoint:null,activeRun:false,scanBusy:false,$:()=>button,chrome:{storage:{local:{get:async()=>({'ztd:guided-resume-checkpoint':{cooldownUntil:1001}})}}},Date:{now:()=>now},clearTimeout(){},setTimeout(fn){tick=fn}});
 assert.equal(button.disabled,true);now=1002;await tick();assert.equal(button.disabled,false);
+
+for(const key of ['b','missing']) {
+ const planResult=await vm.runInNewContext(plan+';collectDownloadPlan({})',{
+  saveAllController:{},sourceWorkerRun:{total:1,scope:{itemIds:{recordings:[key]}}},
+  scanRows:()=>['a','b'].map(key=>({key,hasDownload:true})),getPaginationState:()=>({totalPages:1}),
+  rowSignature:()=>'1',log(){},buildPlannedEntry:row=>row,applyCollisionSafeFilenames:a=>a,gotoNextPage:async()=>({ok:false,reason:'no-next-page'})});
+ assert.equal(planResult.ok,key==='b');
+ if(planResult.ok) assert.deepEqual(Array.from(planResult.entries,r=>r.key),['b']);
+}

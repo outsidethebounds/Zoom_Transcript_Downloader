@@ -166,7 +166,7 @@ function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
-async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null, resumeCheckpoint = null) {
+async function startCoordinatedSourceRun(mode, explicitSelected = null, totals = null, diagnosticStopAfterFirstFailure = false, explicitSettings = null, resumeCheckpoint = null, itemIds = null) {
   const selected = Array.isArray(explicitSelected) ? sourceApi.orderedExplicitSources(explicitSelected) : mode === 'page' ? ['recordings'] : sourceApi.orderedSources({ recordings: document.querySelector('#ztd-source-recordings')?.checked, myNotes: document.querySelector('#ztd-source-notes')?.checked });
   if (selected.includes('recordings') && !recordingCapability?.available) { showToast(recordingCapability?.reason || 'Recording export is unavailable.', 'warn', 8000); return { ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }; }
   const settings = explicitSettings && typeof explicitSettings === 'object' ? explicitSettings : await getSettings();
@@ -176,7 +176,7 @@ async function startCoordinatedSourceRun(mode, explicitSelected = null, totals =
   setSaveAllRunning(true);
   const activity = document.querySelector('#ztd-activity-note');
   if (activity) activity.textContent = 'Starting selected sources in an inactive worker tab.';
-  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true, resumeCheckpoint: resumeCheckpoint || undefined } });
+  const response = await chrome.runtime.sendMessage({ type: `${EXTENSION_NS}:startSourceRun`, payload: { selected, settings, totals: totals && typeof totals === 'object' ? totals : undefined, currentSource: 'recordings', mode, guidedWorkspace: guidedWorkspace === true, originUrl: location.href, scope: mode === 'page' ? { page: getPaginationState().currentPage, rowKeys: scanRows().map(row => row.key) } : itemIds ? { itemIds } : null, diagnosticStopAfterFirstFailure: diagnosticStopAfterFirstFailure === true, resumeCheckpoint: resumeCheckpoint || undefined } });
   if (!response?.ok) { sourceRunRequested = false; saveAllController.running = false; setSaveAllRunning(false); showToast(response?.error || 'Could not start the source batch.', 'error'); }
 }
 
@@ -803,14 +803,22 @@ async function collectDownloadPlan(settings, workerRun = sourceWorkerRun) {
   let pagesVisited = 0;
   let skippedUnavailable = 0;
   let pageNumber = 1;
+  const requested = workerRun?.scope?.itemIds?.recordings;
+  const wanted = requested && new Set(requested);
+  const found = new Set();
 
   while (true) {
     if (saveAllController.stopRequested) {
       return { ok: false, stopped: true, error: 'Stopped during planning.' };
     }
     const allRowsNow = scanRows();
-    const rowsNow = allRowsNow.filter(r => r.hasDownload);
-    const unavailableNow = Math.max(0, allRowsNow.length - rowsNow.length);
+    const scoped = wanted ? allRowsNow.filter(r => wanted.has(r.key)) : allRowsNow;
+    for (const row of scoped) {
+      if (wanted && found.has(row.key)) return {ok:false,error:'Duplicate recording ID. Scan again.'};
+      found.add(row.key);
+    }
+    const rowsNow = scoped.filter(r => r.hasDownload);
+    const unavailableNow = scoped.length - rowsNow.length;
     const signature = rowSignature(allRowsNow);
     const pagination = getPaginationState();
 
@@ -838,6 +846,7 @@ async function collectDownloadPlan(settings, workerRun = sourceWorkerRun) {
     const moved = await gotoNextPage();
     if (!moved.ok) {
       if (moved.reason !== 'no-next-page') return { ok:false, error:'Recording planning interrupted on page ' + pageNumber + '. Check Zoom and retry.' };
+      if (wanted && (!wanted.size || found.size !== wanted.size)) return {ok:false,error:'Selected recordings changed. Scan again.'};
       if (!workerRun?.testLimit && workerRun?.total > 0 && plannedEntries.length + skippedUnavailable !== workerRun.total)
         return { ok:false, error:'Recording inventory changed or rows were not recognized. Scan again.' };
       break;
@@ -1250,7 +1259,8 @@ function renderPanel(rows, settings) {
         let previousItemStartMs = null;
         while (true) {
           const allRowsNow = scanRows();
-          const rowsNow = allRowsNow.filter(r => r.hasDownload);
+          const wantedIds = workerRun.scope?.itemIds?.recordings;
+          const rowsNow = allRowsNow.filter(r => r.hasDownload && (!wantedIds || wantedIds.includes(r.key)));
           const pagination = getPaginationState();
 
           if (!allRowsNow.length) {
@@ -1464,7 +1474,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'zoomTranscriptExtension:stopGuidedScan') { guidedRecordingScanStopped = true; const pending = pendingRecordingMetadataScan; if (pending) { clearTimeout(pending.timer); pendingRecordingMetadataScan = null; pending.reject(new Error('Scan stopped before metadata pagination was exhausted.')); } sendResponse({ ok: true }); return false; }
   if (message?.type === 'zoomTranscriptExtension:startGuidedDownload') {
     if ((message.payload?.selected || []).includes('recordings') && !recordingCapability?.available) { sendResponse({ ok: false, error: recordingCapability?.reason || 'Recording export is unavailable.' }); return false; }
-    startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null);
+    if (message.payload?.itemIds) startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null, message.payload?.itemIds || null);
+    else startCoordinatedSourceRun('all', message.payload?.selected || [], message.payload?.totals || null, message.payload?.diagnosticStopAfterFirstFailure === true, message.payload?.settings || null, message.payload?.resumeCheckpoint || null);
     sendResponse({ ok: true });
     return false;
   }

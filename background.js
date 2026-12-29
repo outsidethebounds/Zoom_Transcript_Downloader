@@ -419,7 +419,7 @@ async function finishSourceRun(run, extra = {}) {
     if (workerResume && String(workerResume.resumeFromSourceId || '') && Number.isInteger(workerResume.total) && workerResume.total > 0) {
       savedResume = {
         version: 1, source: 'myNotes', runId: run.runId, folderName: run.rootFolder, settings: run.settings,
-        inventoryIds: workerResume.inventoryIds, completedIds: workerResume.completedIds,
+        selectedNotes: run.scope?.itemIds?.myNotes || null, inventoryIds: workerResume.inventoryIds, completedIds: workerResume.completedIds,
         resumeFromSourceId: String(workerResume.resumeFromSourceId), total: workerResume.total,
         baseline: { saved: Math.max(0, Number(workerResume.baseline?.saved) || 0), skipped: Math.max(0, Number(workerResume.baseline?.skipped) || 0), duplicatesAvoided: Math.max(0, Number(workerResume.baseline?.duplicatesAvoided) || 0) },
         savedRecordingOccurrenceIds: sanitizeSavedOccurrenceIds(run.recordingSavedOccurrenceIds),
@@ -550,7 +550,7 @@ async function beginSourceRun(payload, sender, sendResponse) {
   const runSettings = resumeCheckpoint?.settings && typeof resumeCheckpoint.settings === 'object' ? resumeCheckpoint.settings : payload.settings || {};
   const runTotals = { ...(payload.totals || {}) };
   if (resumeCheckpoint) runTotals.myNotes = resumeCheckpoint.total;
-  const run = { runId, originTabId, originUrl, rootFolder, settings: runSettings, totals: runTotals, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: sanitizeSavedOccurrenceIds(resumeCheckpoint?.savedRecordingOccurrenceIds), resumeCheckpoint, scope: payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
+  const run = { runId, originTabId, originUrl, rootFolder, settings: runSettings, totals: runTotals, mode: payload.mode === 'page' ? 'page' : 'all', plan: createSourcePlan(selected), results: {}, recordingSavedOccurrenceIds: sanitizeSavedOccurrenceIds(resumeCheckpoint?.savedRecordingOccurrenceIds), resumeCheckpoint, scope: resumeCheckpoint?.selectedNotes ? {itemIds:{myNotes:resumeCheckpoint.selectedNotes}} : payload.scope || null, testLimit: Number.isInteger(payload.testLimit) ? Math.max(1, Math.min(payload.testLimit, 3)) : null, diagnosticStopAfterFirstFailure: payload.diagnosticStopAfterFirstFailure === true, stopRequested: false, finished: false, workerTabId: null, workerStarted: false, guided: payload.guidedWorkspace === true, recordingUrl, notesUrl };
   sourceRunsById.set(runId, run);
   sourceRunByOriginTab.set(originTabId, run);
   await persistRuns();

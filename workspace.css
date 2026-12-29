@@ -11,3 +11,8 @@
 
 #recordings-status[data-state=incomplete],#notes-status[data-state=incomplete]{color:#b42318}
 .download-save-reminder{grid-column:1/-1;margin:5px 0 0;padding-top:8px;border-top:1px solid #e8eef7}
+
+#export-progress{width:100%;height:14px;accent-color:#1862db}
+#export-estimate{font-size:14px;font-variant-numeric:tabular-nums}
+#export-actions:not([hidden]){display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:16px 0}
+:focus-visible{outline:3px solid #2563eb;outline-offset:3px}
