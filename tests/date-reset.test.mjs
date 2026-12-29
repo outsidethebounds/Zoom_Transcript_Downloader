@@ -21,3 +21,15 @@ for (const mode of ['delayed','second','blocked','placeholder']) {
  if(mode==='second')assert.equal(clicks,2);
  if(mode==='placeholder')assert.equal(clicks,0);
 }
+
+{
+ let hovered=false,empty=false;
+ const picker={dispatchEvent(e){if(e.type==='mouseenter')hovered=true},querySelector(){return hovered?{click(){empty=true}}:null}};
+ const period={parentElement:picker,closest:()=>picker,dispatchEvent(){},classList:{contains:()=>empty},get innerText(){return empty?'From - To':'12/29/2025 - 12/29/2026'},click(){throw Error('Calendar is not the reset control')}};
+ const result=await vm.runInNewContext(scan+';scanGuidedRecordingInventory()',{
+  location:{pathname:'/recording/meeting/transcript'},guidedRecordingScanStopped:false,sleep:async()=>{},window:{},MouseEvent:class{constructor(type){this.type=type}},
+  document:{querySelector:s=>s.includes('password')?null:s.includes('combobox')?period:{value:''}},
+  requestRecordingMetadataScan:async()=>{assert.ok(empty);return {rows:[],pages:1,expectedCount:0}}
+ });
+ assert.equal(result.ok,true);
+}

@@ -899,12 +899,22 @@ async function scanGuidedRecordingInventory() {
   for (let attempt=0; attempt<2 && !cleared(); attempt++) {
     const field = getPeriod();
     if (!field) { await sleep(300); continue; }
-    if (field.getAttribute?.('aria-expanded') !== 'true') field.click();
+    // Zoom mounts the clear button on mouse entry, not in the calendar.
+    const picker = field.closest?.('.zoom-date-picker');
+    if (picker) {
+      for (const target of new Set([picker,field.parentElement,field])) {
+        for (const type of ['mouseover','mouseenter','mousemove'])
+          target.dispatchEvent(new MouseEvent(type,{bubbles:type!=='mouseenter',view:window}));
+      }
+      await sleep(100);
+    } else if (field.getAttribute?.('aria-expanded') !== 'true') field.click();
     let clicked = false;
     for (let tick=0; tick<45 && !cleared(); tick++) {
       if (guidedRecordingScanStopped) return {ok:false,stopped:true,error:'Scan stopped.'};
       const live = getPeriod();
-      const button = !clicked && live && clearControl(live);
+      const button = !clicked && live && (picker
+        ? live.closest('.zoom-date-picker')?.querySelector('button.zoom-date-picker__clear[aria-label="Clear selection"]:not([disabled]):not([aria-disabled="true"])')
+        : clearControl(live));
       if (button) { button.click(); clicked=true; }
       await sleep(100);
     }
